@@ -4,13 +4,13 @@
 
 <p align="center">
   <a href="https://trendshift.io/repositories/15049" target="_blank">
-    <img src="https://trendshift.io/api/badge/repositories/15049" alt="yichuan-w/LEANN | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/>
+    <img src="https://trendshift.io/api/badge/repositories/15049" alt="StarTrail-org/LEANN | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/>
   </a>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Python-3.9%20%7C%203.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue.svg" alt="Python Versions">
-  <img src="https://github.com/yichuan-w/LEANN/actions/workflows/build-and-publish.yml/badge.svg" alt="CI Status">
+  <img src="https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue.svg" alt="Python Versions">
+  <img src="https://github.com/StarTrail-org/LEANN/actions/workflows/build-and-publish.yml/badge.svg" alt="CI Status">
   <img src="https://img.shields.io/badge/Platform-Ubuntu%20%26%20Arch%20%26%20WSL%20%7C%20macOS%20(ARM64%2FIntel)%20%7C%20Windows-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License">
   <img src="https://img.shields.io/badge/MCP-Native%20Integration-blue" alt="MCP Integration">
@@ -36,7 +36,7 @@
   <p>
     We'd love for you to be part of the LEANN community!<br>
     👉 <a href="https://join.slack.com/t/leann-e2u9779/shared_invite/zt-3ol2ww9ic-Eg_kB8omwe6xmYVd0epr4Q"><b>Join LEANN Slack</b></a><br>
-    If the invite link has expired or you have trouble joining, please <a href="https://github.com/yichuan-w/LEANN/issues">open an issue</a> and we'll help you get in!
+    If the invite link has expired or you have trouble joining, please <a href="https://github.com/StarTrail-org/LEANN/issues">open an issue</a> and we'll help you get in!
   </p>
 </div>
 
@@ -49,7 +49,7 @@ LEANN is an innovative vector database that democratizes personal AI. Transform 
 
 LEANN achieves this through *graph-based selective recomputation* with *high-degree preserving pruning*, computing embeddings on-demand instead of storing them all. [Illustration Fig →](#️-architecture--how-it-works) | [Paper →](https://arxiv.org/abs/2506.08276)
 
-**Ready to RAG Everything?** Transform your laptop into a personal AI assistant that can semantic search your **[file system](#-personal-data-manager-process-any-documents-pdf-txt-md)**, **[emails](#-your-personal-email-secretary-rag-on-apple-mail)**, **[browser history](#-time-machine-for-the-web-rag-your-entire-browser-history)**, **[chat history](#-wechat-detective-unlock-your-golden-memories)** ([WeChat](#-wechat-detective-unlock-your-golden-memories), [iMessage](#-imessage-history-your-personal-conversation-archive)), **[agent memory](#-chatgpt-chat-history-your-personal-ai-conversation-archive)** ([ChatGPT](#-chatgpt-chat-history-your-personal-ai-conversation-archive), [Claude](#-claude-chat-history-your-personal-ai-conversation-archive)), **[live data](#mcp-integration-rag-on-live-data-from-any-platform)** ([Slack](#slack-messages-search-your-team-conversations), [Twitter](#-twitter-bookmarks-your-personal-tweet-library)), **[codebase](#-claude-code-integration-transform-your-development-workflow)**\* , or external knowledge bases (i.e., 60M documents) - all on your laptop, with zero cloud costs and complete privacy.
+**Ready to RAG Everything?** Transform your laptop into a personal AI assistant that can semantic search your **[file system](#-personal-data-manager-process-any-documents-pdf-txt-md)**, **[emails](#-your-personal-email-secretary-rag-on-apple-mail)**, **[browser history](#-time-machine-for-the-web-rag-your-entire-browser-history)**, **[chat history](#-wechat-detective-unlock-your-golden-memories)** ([WeChat](#-wechat-detective-unlock-your-golden-memories), [iMessage](#-imessage-history-your-personal-conversation-archive)), **[agent memory](#-chatgpt-chat-history-your-personal-ai-conversation-archive)** ([ChatGPT](#-chatgpt-chat-history-your-personal-ai-conversation-archive), [Claude](#-claude-chat-history-your-personal-ai-conversation-archive)), **[live data](#mcp-integration-rag-on-live-data-from-any-platform)** ([Slack](#slack-messages-search-your-team-conversations), [Twitter](#-twitter-bookmarks-your-personal-tweet-library)), **[codebase](#-claude-code-integration-transform-your-development-workflow)**\*, or external knowledge bases (i.e., 60M documents) - all on your laptop, with zero cloud costs and complete privacy.
 
 
 \* Claude Code only supports basic `grep`-style keyword search. **LEANN** is a drop-in **semantic search MCP service fully compatible with Claude Code**, unlocking intelligent retrieval without changing your workflow. 🔥 Check out [the easy setup →](packages/leann-mcp/README.md)
@@ -75,6 +75,20 @@ LEANN achieves this through *graph-based selective recomputation* with *high-deg
 
 ✨ **No Accuracy Loss:** Maintain the same search quality as heavyweight solutions while using 97% less storage.
 
+## Making Your Coding Agent Smarter
+
+We plugged LEANN into Claude Code and compared it with BM25 on 30 SWE-Bench Pro tasks from ContextBench, keeping the model, agent, tools, and 8,192-token retrieval budget fixed.
+
+<p align="center">
+  <img src="assets/contextbench_leann_vs_bm25.png" alt="LEANN vs BM25 on ContextBench relevant-code recall, exploration coverage, and agent token usage" width="100%">
+</p>
+
+With LEANN, the agent achieved **2.1× the initial relevant-code recall** (24.2% vs. 11.4%), reached **12.6 percentage points higher relevant-code coverage after exploration** (38.4% vs. 25.8%), and used **8.4% fewer tokens** (3.22M vs. 3.51M).
+
+LEANN surfaces relevant code earlier, so coding agents can spend more of their context window reasoning about the right files instead of repeatedly scanning the repository. **[Reproduce the benchmark →](benchmarks/contextbench/README.md)**
+
+*Note: Results are macro-averaged annotated gold-line metrics over 30 SWE-Bench Pro tasks. Better context access does not guarantee issue resolution.*
+
 ## Installation
 
 ### 📦 Prerequisites: Install uv
@@ -90,7 +104,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 Clone the repository to access all examples and try amazing applications,
 
 ```bash
-git clone https://github.com/yichuan-w/LEANN.git leann
+git clone https://github.com/StarTrail-org/LEANN.git leann
 cd leann
 ```
 
@@ -104,6 +118,10 @@ uv pip install leann
 # CPU-only (Linux): use the `cpu` extra (e.g. `leann[cpu]`)
 ```
 
+> **macOS note:** prebuilt wheels require **macOS 15 or later** on Apple Silicon (`macosx_15_0_arm64`), and macOS 15 or later on Intel. Releases after `0.3.9` no longer ship a `macosx_14_0_arm64` wheel, because GitHub retired the macOS 14 runner and the replacement runner's system libraries (`libomp`, `libzmq`, `libsodium`) carry a 15.0 minimum, so a 14.0-tagged wheel cannot honestly be produced. On macOS 14, either pin the last release that ships one, `uv pip install 'leann==0.3.9'`, or build from source (below). `0.3.9` has `macosx_14_0_arm64` wheels for Python 3.10 through 3.14.
+
+> **Linux note:** if a later `leann build` fails with `Security Violation [pathsec.open]: refusing multiply-linked file`, reinstall with `UV_LINK_MODE=copy uv pip install --reinstall ...` (or `UV_LINK_MODE=copy uv tool install --reinstall ...`) - uv's default hardlink installs trip nltk's hardened file loader bundled with llama-index. If it instead fails with `Resource 'stopwords' not found` after `NLTK will not read data from ...` warnings, the environment is group-writable: `export NLTK_DATA=` a private directory (`mkdir -m 700`). Details in the [FAQ](docs/faq.md).
+
 <!--
 > Low-resource? See "Low-resource setups" in the [Configuration Guide](docs/configuration-guide.md#low-resource-setups). -->
 
@@ -115,7 +133,7 @@ uv pip install leann
 
 
 ```bash
-git clone https://github.com/yichuan-w/LEANN.git leann
+git clone https://github.com/StarTrail-org/LEANN.git leann
 cd leann
 git submodule update --init --recursive
 ```
@@ -131,7 +149,7 @@ uv sync --extra diskann
 
 **Linux (Ubuntu/Debian):**
 
-Note: On Ubuntu 20.04, you may need to build a newer Abseil and pin Protobuf (e.g., v3.20.x) for building DiskANN. See [Issue #30](https://github.com/yichuan-w/LEANN/issues/30) for a step-by-step note.
+Note: On Ubuntu 20.04, you may need to build a newer Abseil and pin Protobuf (e.g., v3.20.x) for building DiskANN. See [Issue #30](https://github.com/StarTrail-org/LEANN/issues/30) for a step-by-step note.
 
 You can manually install [Intel oneAPI MKL](https://www.intel.com/content/www/us/en/developer/tools/oneapi/onemkl.html) instead of `libmkl-full-dev` for DiskANN. You can also use `libopenblas-dev` for building HNSW only, by removing `--extra diskann` in the command below.
 
@@ -162,7 +180,7 @@ uv sync --extra diskann
 
 **Linux (RHEL / CentOS Stream / Oracle / Rocky / AlmaLinux):**
 
-See [Issue #50](https://github.com/yichuan-w/LEANN/issues/50) for more details.
+See [Issue #50](https://github.com/StarTrail-org/LEANN/issues/50) for more details.
 
 ```bash
 sudo dnf groupinstall -y "Development Tools"
@@ -207,7 +225,7 @@ uv sync --extra diskann
 
 Our declarative API makes RAG as easy as writing a config file.
 
-Check out [demo.ipynb](demo.ipynb) or [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/yichuan-w/LEANN/blob/main/demo.ipynb)
+Check out [demo.ipynb](demo.ipynb) or [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/StarTrail-org/LEANN/blob/main/demo.ipynb)
 
 ```python
 from leann import LeannBuilder, LeannSearcher, LeannChat
@@ -287,6 +305,7 @@ Below is a list of base URLs for common providers to get you started.
 | **vLLM** | `http://localhost:8000/v1`  |
 | **llama.cpp** | `http://localhost:8080/v1`  |
 | **SGLang** | `http://localhost:30000/v1` |
+| **Rapid-MLX** (Apple Silicon) | `http://localhost:8000/v1` |
 | **LiteLLM** | `http://localhost:4000`     |
 
 -----
@@ -440,6 +459,31 @@ python -m apps.document_rag --enable-code-chunking --data-dir "./my_project"
 # Or use the specialized code RAG for better code understanding
 python -m apps.code_rag --repo-dir "./my_codebase" --query "How does authentication work?"
 ```
+
+</details>
+
+<details>
+<summary><strong>📋 Click to expand: Scanned PDFs and images (OCR)</strong></summary>
+
+OCR uses [MinerU](https://github.com/opendatalab/MinerU), which is optional. The first OCR run downloads its models, which take over 1 GB.
+
+```bash
+pip install "mineru>=4.0,<5"
+
+# Auto-detect (the default once MinerU is installed): OCR images, scanned PDFs, and scanned pages inside other PDFs
+python -m apps.document_rag --data-dir "./scans" --query "What does the letter ask for?"
+
+# Force OCR on every PDF, even ones with a text layer
+python -m apps.document_rag --data-dir "./scans" --use-ocr --query "What does the letter ask for?"
+
+# Choose a tier: flash, basic, standard (default), or advanced. Faster tiers are less accurate
+python -m apps.document_rag --data-dir "./scans" --use-ocr --ocr-tier basic --query "What does the letter ask for?"
+
+# Turn off auto-detect
+python -m apps.document_rag --data-dir "./scans" --no-auto-detect-scanned --query "What does the letter ask for?"
+```
+
+Do not install `mineru[torch]` in the same environment, because it needs a newer `transformers` than LEANN allows. See [OCR accuracy on olmOCR-Bench](benchmarks/ocr_benchmark/README.md) for test results.
 
 </details>
 
@@ -893,6 +937,14 @@ Once your iMessage conversations are indexed, you can search with queries like:
 
 ### MCP Integration: RAG on Live Data from Any Platform
 
+**Web documents:** [Search and fetch with Parallel Search MCP](docs/parallel-mcp.md)
+without an API key: `python -m apps.parallel_rag` searches, indexes, and answers in one
+command, or export Markdown for `leann build`.
+
+**Web pages:** [Search and scrape with Outcrawl](docs/outcrawl.md) using an
+`OUTCRAWL_API_KEY`: `python -m apps.outcrawl_rag --scrape` indexes whole result pages
+as Markdown, or export them for `leann build`.
+
 Connect to live data sources through the Model Context Protocol (MCP). LEANN now supports real-time RAG on platforms like Slack, Twitter, and more through standardized MCP servers.
 
 **Key Benefits:**
@@ -1138,8 +1190,9 @@ leann build INDEX_NAME --docs DIRECTORY|FILE [DIRECTORY|FILE ...] [OPTIONS]
 Options:
   --backend {hnsw,diskann}     Backend to use (default: hnsw)
   --embedding-model MODEL      Embedding model (default: facebook/contriever)
-  --graph-degree N             Graph degree (default: 32)
-  --complexity N               Build complexity (default: 64)
+  --graph-degree N             Graph degree (default: backend's own; HNSW M=32, DiskANN 32)
+  --complexity N               Build complexity (default: backend's own; HNSW efConstruction=200, DiskANN 64)
+  --num-threads N              Build threads (default: backend's own; HNSW all cores on Linux, DiskANN 8)
   --force                      Force rebuild existing index
   --compact / --no-compact     Use compact storage (default: true). Must be `no-compact` for `no-recompute` build.
   --recompute / --no-recompute Enable recomputation (default: true)
@@ -1339,7 +1392,7 @@ This work is done at [**Berkeley Sky Computing Lab**](https://sky.cs.berkeley.ed
 
 ## Star History
 
-[![Star History Chart](https://api.star-history.com/svg?repos=yichuan-w/LEANN&type=Date)](https://www.star-history.com/#yichuan-w/LEANN&Date)
+[![Star History Chart](https://star-history.dera.page/svg?repos=StarTrail-org/LEANN&type=Date)](https://star-history.dera.page/#StarTrail-org/LEANN&Date)
 <p align="center">
   <strong>⭐ Star us on GitHub if Leann is useful for your research or applications!</strong>
 </p>
@@ -1350,4 +1403,4 @@ This work is done at [**Berkeley Sky Computing Lab**](https://sky.cs.berkeley.ed
 
 ## 🤖 Explore LEANN with AI
 
-LEANN is indexed on [DeepWiki](https://deepwiki.com/yichuan-w/LEANN), so you can ask questions to LLMs using Deep Research to explore the codebase and get help to add new features.
+LEANN is indexed on [DeepWiki](https://deepwiki.com/StarTrail-org/LEANN), so you can ask questions to LLMs using Deep Research to explore the codebase and get help to add new features.

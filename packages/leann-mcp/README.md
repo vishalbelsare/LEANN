@@ -37,8 +37,10 @@ claude mcp list | cat
 
 Once connected, you'll have access to these powerful semantic search tools in Claude Code:
 
+- **`leann_search`** - Semantic code search with file paths, scores, and context
 - **`leann_list`** - List all available indexes across your projects
-- **`leann_search`** - Perform semantic searches across code and documents
+- **`leann_build`** - Build or incrementally update an index (keeps it current as code changes)
+- **`leann_status`** - Show index details: backend, embedding model, chunk count, file count, size
 
 
 ## 🎯 Quick Start Example
@@ -72,7 +74,7 @@ leann build my-repo --docs $(git ls-files) --embedding-mode sentence-transformer
 # Index only tracked Python files from Git.
 leann build my-python-code --docs $(git ls-files "*.py") --embedding-mode sentence-transformers --embedding-model all-MiniLM-L6-v2 --backend hnsw
 
-# If you encounter empty requests caused by empty files (e.g., __init__.py), exclude zero-byte files. Thanks @ww2283 for pointing [that](https://github.com/yichuan-w/LEANN/issues/48) out
+# If you encounter empty requests caused by empty files (e.g., __init__.py), exclude zero-byte files. Thanks @ww2283 for pointing [that](https://github.com/StarTrail-org/LEANN/issues/48) out
 leann build leann-prospec-lig --docs $(find ./src -name "*.py" -not -empty) --embedding-mode openai --embedding-model text-embedding-3-small
 ```
 

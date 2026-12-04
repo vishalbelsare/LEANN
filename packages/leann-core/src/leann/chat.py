@@ -8,11 +8,15 @@ import difflib
 import logging
 import os
 from abc import ABC, abstractmethod
-from typing import Any, Optional, cast
+from typing import Any, Callable, Optional, cast
 
 from .settings import (
     resolve_anthropic_api_key,
     resolve_anthropic_base_url,
+    resolve_atlascloud_api_key,
+    resolve_atlascloud_base_url,
+    resolve_litellm_api_key,
+    resolve_litellm_base_url,
     resolve_minimax_api_key,
     resolve_minimax_base_url,
     resolve_novita_api_key,
@@ -421,6 +425,20 @@ def validate_model_and_suggest(
     return None  # Model is valid or we can't check
 
 
+def _report_token_usage(usage: Any, emit: Callable[[str], Any]) -> None:
+    """Report token counts from an OpenAI-style response through ``emit``.
+
+    ``usage`` is optional in the chat completions schema (``Optional[CompletionUsage]``
+    in the openai SDK), so a missing value must not turn a good completion into an error.
+    """
+    if usage is None:
+        return
+    emit(
+        f"Total tokens = {usage.total_tokens}, prompt tokens = {usage.prompt_tokens}, "
+        f"completion tokens = {usage.completion_tokens}"
+    )
+
+
 class LLMInterface(ABC):
     """Abstract base class for a generic Language Model (LLM) interface."""
 
@@ -505,6 +523,7 @@ class OllamaChat(LLMInterface):
 
         # Handle thinking budget for reasoning models
         options = kwargs.copy()
+        think = None
         thinking_budget = kwargs.get("thinking_budget")
         if thinking_budget:
             # Remove thinking_budget from options as it's not a standard Ollama option
@@ -514,12 +533,11 @@ class OllamaChat(LLMInterface):
                 "gpt-oss:20b",
                 "gpt-oss:120b",
                 "deepseek-r1",
-                "deepseek-coder",
             ]
 
             if thinking_budget in ["low", "medium", "high"]:
                 if any(model in self.model.lower() for model in reasoning_supported_models):
-                    options["reasoning"] = {"effort": thinking_budget, "exclude": False}
+                    think = thinking_budget
                     logger.info(f"Applied reasoning effort={thinking_budget} to model {self.model}")
                 else:
                     logger.warning(
@@ -532,6 +550,9 @@ class OllamaChat(LLMInterface):
             "stream": False,  # Keep it simple for now
             "options": options,
         }
+        if think:
+            # `think` is a top-level request field; Ollama ignores it inside `options`
+            payload["think"] = think
         logger.debug(f"Sending request to Ollama: {payload}")
         try:
             logger.info("Sending request to Ollama and waiting for response...")
@@ -733,7 +754,7 @@ class HFChat(LLMInterface):
 class GeminiChat(LLMInterface):
     """LLM interface for Google Gemini models."""
 
-    def __init__(self, model: str = "gemini-2.5-flash", api_key: Optional[str] = None):
+    def __init__(self, model: str = "gemini-3.5-flash-lite", api_key: Optional[str] = None):
         self.model = model
         self.api_key = api_key or os.getenv("GEMINI_API_KEY")
 
@@ -858,9 +879,7 @@ class OpenAIChat(LLMInterface):
 
         try:
             response = cast(Any, self.client.chat.completions).create(**params)
-            print(
-                f"Total tokens = {response.usage.total_tokens}, prompt tokens = {response.usage.prompt_tokens}, completion tokens = {response.usage.completion_tokens}"
-            )
+            _report_token_usage(response.usage, print)
             if response.choices[0].finish_reason == "length":
                 print("The query is exceeding the maximum allowed number of tokens")
             return response.choices[0].message.content.strip()
@@ -925,8 +944,12 @@ class AnthropicChat(LLMInterface):
 
             response = self.client.messages.create(**params)
 
-            # Extract text from response
-            response_text = response.content[0].text
+            # Extract text from response. Models with thinking enabled return
+            # non-text blocks (e.g. "thinking") before the text, so join only
+            # the text blocks instead of reading content[0].
+            response_text = "".join(
+                block.text for block in response.content if getattr(block, "type", None) == "text"
+            )
 
             # Log token usage
             print(
@@ -1001,9 +1024,7 @@ class MiniMaxChat(LLMInterface):
 
         try:
             response = cast(Any, self.client.chat.completions).create(**params)
-            print(
-                f"Total tokens = {response.usage.total_tokens}, prompt tokens = {response.usage.prompt_tokens}, completion tokens = {response.usage.completion_tokens}"
-            )
+            _report_token_usage(response.usage, print)
             if response.choices[0].finish_reason == "length":
                 print("The query is exceeding the maximum allowed number of tokens")
             return response.choices[0].message.content.strip()
@@ -1071,15 +1092,173 @@ class NovitaChat(LLMInterface):
 
         try:
             response = cast(Any, self.client.chat.completions).create(**params)
-            logger.info(
-                f"Total tokens = {response.usage.total_tokens}, prompt tokens = {response.usage.prompt_tokens}, completion tokens = {response.usage.completion_tokens}"
-            )
+            _report_token_usage(response.usage, logger.info)
             if response.choices[0].finish_reason == "length":
                 logger.warning("The query is exceeding the maximum allowed number of tokens")
             return response.choices[0].message.content.strip()
         except Exception as e:
             logger.error(f"Error communicating with Novita: {e}")
             return f"Error: Could not get a response from Novita. Details: {e}"
+
+
+class AtlasCloudChat(LLMInterface):
+    """LLM interface for Atlas Cloud models via the OpenAI-compatible API."""
+
+    def __init__(
+        self,
+        model: str = "deepseek-ai/deepseek-v4-pro",
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
+    ):
+        self.model = model
+        self.base_url = resolve_atlascloud_base_url(base_url)
+        self.api_key = resolve_atlascloud_api_key(api_key)
+
+        if not self.api_key:
+            raise ValueError(
+                "Atlas Cloud API key is required. Set ATLASCLOUD_API_KEY or ATLAS_CLOUD_API_KEY environment variable or pass api_key parameter."
+            )
+
+        logger.info(
+            "Initializing Atlas Cloud Chat with model='%s' and base_url='%s'",
+            model,
+            self.base_url,
+        )
+
+        try:
+            import openai
+
+            self.client = openai.OpenAI(api_key=self.api_key, base_url=self.base_url)
+        except ImportError:
+            raise ImportError(
+                "The 'openai' library is required for Atlas Cloud models. Please install it with 'pip install openai'."
+            )
+
+    def ask(self, prompt: str, **kwargs) -> str:
+        params = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": kwargs.get("temperature", 0.7),
+            "max_tokens": kwargs.get("max_tokens", 1000),
+        }
+
+        if "top_p" in kwargs:
+            params["top_p"] = kwargs["top_p"]
+
+        logger.info(f"Sending request to Atlas Cloud with model {self.model}")
+
+        try:
+            response = cast(Any, self.client.chat.completions).create(**params)
+            _report_token_usage(response.usage, logger.info)
+            if response.choices[0].finish_reason == "length":
+                logger.warning("The query is exceeding the maximum allowed number of tokens")
+            return response.choices[0].message.content.strip()
+        except Exception as e:
+            logger.error(f"Error communicating with Atlas Cloud: {e}")
+            return f"Error: Could not get a response from Atlas Cloud. Details: {e}"
+
+
+class LiteLLMChat(LLMInterface):
+    """LLM interface for 100+ providers through LiteLLM's unified gateway.
+
+    LiteLLM routes to the right provider based on the model string's prefix,
+    so a single interface covers OpenAI, Anthropic, Gemini, Bedrock, Vertex,
+    Azure, Groq, OpenRouter, and many more:
+        - ``gpt-4o`` -> OpenAI
+        - ``anthropic/claude-haiku-4-5`` -> Anthropic
+        - ``gemini/gemini-3.5-flash-lite`` -> Google Gemini
+        - ``openrouter/meta-llama/llama-3.1-70b-instruct`` -> OpenRouter
+        - ``bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0`` -> AWS Bedrock
+
+    Credentials are read from each provider's own environment variable
+    (``OPENAI_API_KEY``, ``ANTHROPIC_API_KEY``, ...) automatically. Set
+    ``base_url`` + ``api_key`` only to route through a self-hosted LiteLLM
+    proxy instead of calling providers directly.
+    """
+
+    def __init__(
+        self,
+        model: str = "gpt-4o",
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
+    ):
+        self.model = model
+        self.api_key = resolve_litellm_api_key(api_key)
+        self.base_url = resolve_litellm_base_url(base_url)
+
+        logger.info(
+            "Initializing LiteLLM Chat with model='%s' and base_url='%s'",
+            model,
+            self.base_url,
+        )
+
+        try:
+            import litellm  # noqa: F401
+        except ImportError:
+            raise ImportError(
+                "The 'litellm' library is required for LiteLLM models. "
+                "Install it with 'pip install litellm' or 'pip install leann-core[litellm]'."
+            )
+
+    def ask(self, prompt: str, **kwargs) -> str:
+        import litellm
+
+        params: dict[str, Any] = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": kwargs.get("temperature", 0.7),
+            "max_tokens": kwargs.get("max_tokens", 1000),
+            # Silently drop kwargs a given provider doesn't accept so the same
+            # config works across OpenAI, Anthropic, Gemini, Bedrock, etc.
+            "drop_params": True,
+        }
+
+        # Only forward credentials/endpoint when explicitly set; otherwise let
+        # LiteLLM fall back to the provider's own environment variables.
+        if self.api_key:
+            params["api_key"] = self.api_key
+        if self.base_url:
+            params["api_base"] = self.base_url
+
+        # Map the repo's thinking budget onto LiteLLM's unified reasoning_effort
+        # param, but only for models that actually reason. Attaching it blindly
+        # errors on non-reasoning models when routed through a LiteLLM proxy
+        # (client-side drop_params isn't honored server-side).
+        thinking_budget = kwargs.get("thinking_budget")
+        if thinking_budget in ("low", "medium", "high"):
+            try:
+                supports_reasoning = litellm.supports_reasoning(self.model)
+            except Exception:
+                supports_reasoning = False
+            if supports_reasoning:
+                params["reasoning_effort"] = thinking_budget
+            else:
+                logger.warning(
+                    "Thinking budget '%s' requested but model '%s' does not support "
+                    "reasoning; ignoring it.",
+                    thinking_budget,
+                    self.model,
+                )
+
+        if "top_p" in kwargs:
+            params["top_p"] = kwargs["top_p"]
+
+        # Forward any remaining explicit kwargs (already-handled keys excluded).
+        for k, v in kwargs.items():
+            if k not in {"temperature", "max_tokens", "top_p", "thinking_budget"}:
+                params[k] = v
+
+        logger.info(f"Sending request to LiteLLM with model {self.model}")
+
+        try:
+            response = cast(Any, litellm.completion(**params))
+            _report_token_usage(response.usage, print)
+            if response.choices[0].finish_reason == "length":
+                print("The query is exceeding the maximum allowed number of tokens")
+            return response.choices[0].message.content.strip()
+        except Exception as e:
+            logger.error(f"Error communicating with LiteLLM: {e}")
+            return f"Error: Could not get a response from LiteLLM. Details: {e}"
 
 
 class SimulatedChat(LLMInterface):
@@ -1133,13 +1312,18 @@ def get_llm(llm_config: Optional[dict[str, Any]] = None) -> LLMInterface:
             base_url=llm_config.get("base_url"),
         )
     elif llm_type == "gemini":
-        return GeminiChat(model=model or "gemini-2.5-flash", api_key=llm_config.get("api_key"))
+        return GeminiChat(model=model or "gemini-3.5-flash-lite", api_key=llm_config.get("api_key"))
     elif llm_type == "anthropic":
-        return AnthropicChat(
-            model=model or "claude-3-5-sonnet-20241022",
-            api_key=llm_config.get("api_key"),
-            base_url=llm_config.get("base_url"),
-        )
+        # The default model is AnthropicChat's signature default and nothing else.
+        # Naming it here as well is what let the two drift apart: the factory went on
+        # building a model Anthropic had retired long after the class had moved off it.
+        anthropic_kwargs: dict[str, Any] = {
+            "api_key": llm_config.get("api_key"),
+            "base_url": llm_config.get("base_url"),
+        }
+        if model:
+            anthropic_kwargs["model"] = model
+        return AnthropicChat(**anthropic_kwargs)
     elif llm_type == "minimax":
         return MiniMaxChat(
             model=model or "MiniMax-M2.5",
@@ -1149,6 +1333,18 @@ def get_llm(llm_config: Optional[dict[str, Any]] = None) -> LLMInterface:
     elif llm_type == "novita":
         return NovitaChat(
             model=model or "moonshotai/kimi-k2.5",
+            api_key=llm_config.get("api_key"),
+            base_url=llm_config.get("base_url"),
+        )
+    elif llm_type in {"atlascloud", "atlas-cloud", "atlas"}:
+        return AtlasCloudChat(
+            model=model or "deepseek-ai/deepseek-v4-pro",
+            api_key=llm_config.get("api_key"),
+            base_url=llm_config.get("base_url"),
+        )
+    elif llm_type == "litellm":
+        return LiteLLMChat(
+            model=model or "gpt-4o",
             api_key=llm_config.get("api_key"),
             base_url=llm_config.get("base_url"),
         )

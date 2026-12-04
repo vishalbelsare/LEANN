@@ -9,6 +9,15 @@ on:
         type: string
         default: ''
 
+env:
+  # Large matrix builds download many Python wheels in parallel. Give transient
+  # PyPI/CDN stalls enough room to recover instead of failing a whole PR run.
+  UV_HTTP_RETRIES: "8"
+  UV_HTTP_TIMEOUT: "120"
+  UV_HTTP_CONNECT_TIMEOUT: "30"
+  UV_CONCURRENT_DOWNLOADS: "8"
+  UV_NO_PROGRESS: "1"
+
 jobs:
   lint:
     name: Lint and Format Check
@@ -23,10 +32,12 @@ jobs:
         uses: astral-sh/setup-uv@v6
         with:
           python-version: '3.11'
+          enable-cache: true
+          cache-dependency-glob: uv.lock
 
       - name: Run pre-commit with only lint group (no project deps)
         run: |
-          uv run --only-group lint pre-commit run --all-files --show-diff-on-failure
+          uv run --frozen --only-group lint pre-commit run --all-files --show-diff-on-failure
 
   type-check:
     name: Type Check with ty
@@ -41,6 +52,8 @@ jobs:
         uses: astral-sh/setup-uv@v6
         with:
           python-version: '3.11'
+          enable-cache: true
+          cache-dependency-glob: uv.lock
 
       - name: Install ty
         run: uv tool install ty==0.0.17
@@ -57,7 +70,7 @@ jobs:
       run:
         shell: bash
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           # Note: Python 3.9 dropped - uses PEP 604 union syntax (str | None)
@@ -70,6 +83,8 @@ jobs:
             python: '3.12'
           - os: ubuntu-22.04
             python: '3.13'
+          - os: ubuntu-22.04
+            python: '3.14'
           # ARM64 Linux builds
           - os: ubuntu-22.04-arm
             python: '3.10'
@@ -79,14 +94,14 @@ jobs:
             python: '3.12'
           - os: ubuntu-22.04-arm
             python: '3.13'
-          - os: macos-14
-            python: '3.10'
-          - os: macos-14
-            python: '3.11'
-          - os: macos-14
-            python: '3.12'
-          - os: macos-14
-            python: '3.13'
+          - os: ubuntu-22.04-arm
+            python: '3.14'
+          # macos-14 removed: GitHub retired the runner image. Its jobs were cancelled
+          # rather than scheduled, which `gh pr checks` reports as a failure on every PR.
+          # A 14.0 deployment target is not reachable from a macos-15 runner either --
+          # the Homebrew bottles there (libomp, libzmq, libsodium) have a 15.0 minimum, so
+          # delocate refuses to tag the wheel 14.0. The prebuilt arm64 floor is therefore
+          # macOS 15; macOS 14 users build from source or pin leann==0.3.9.
           - os: macos-15
             python: '3.10'
           - os: macos-15
@@ -95,9 +110,12 @@ jobs:
             python: '3.12'
           - os: macos-15
             python: '3.13'
+          - os: macos-15
+            python: '3.14'
           # Intel Mac builds (x86_64) - replaces deprecated macos-13
-          # Note: Python 3.13 excluded - PyTorch has no wheels for macOS x86_64 + Python 3.13
-          # (PyTorch <=2.4.1 lacks cp313, PyTorch >=2.5.0 dropped Intel Mac support)
+          # Note: Python 3.13+ excluded - PyTorch has no wheels for macOS x86_64 + Python >=3.13
+          # (PyTorch <=2.4.1 lacks cp313, PyTorch >=2.5.0 dropped Intel Mac support;
+          # no macosx x86_64 cp314 wheel either as of torch 2.13.0)
           - os: macos-15-intel
             python: '3.10'
           - os: macos-15-intel
@@ -113,6 +131,8 @@ jobs:
             python: '3.12'
           - os: macos-26
             python: '3.13'
+          - os: macos-26
+            python: '3.14'
           # Windows validation (native HNSW + DiskANN build/install path)
           - os: windows-2022
             python: '3.11'
@@ -134,6 +154,8 @@ jobs:
         uses: astral-sh/setup-uv@v6
         with:
           python-version: ${{ matrix.python }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
 
       - name: Install system dependencies (Ubuntu)
         if: runner.os == 'Linux'
@@ -156,8 +178,28 @@ jobs:
           if [[ "$ARCH" == "x86_64" ]]; then
             # Install Intel MKL for DiskANN on x86_64
             echo "📦 Installing Intel MKL for x86_64..."
-            wget -q https://registrationcenter-download.intel.com/akdlm/IRC_NAS/79153e0f-74d7-45af-b8c2-258941adf58a/intel-onemkl-2025.0.0.940.sh
-            sudo sh intel-onemkl-2025.0.0.940.sh -a --components intel.oneapi.lin.mkl.devel --action install --eula accept -s
+            MKL_INSTALLER=intel-onemkl-2025.0.0.940.sh
+            MKL_READY=0
+            for attempt in 1 2 3; do
+              echo "MKL installation attempt ${attempt}/3"
+              if wget -q https://registrationcenter-download.intel.com/akdlm/IRC_NAS/79153e0f-74d7-45af-b8c2-258941adf58a/${MKL_INSTALLER} \
+                && sudo sh ${MKL_INSTALLER} -a --components intel.oneapi.lin.mkl.devel \
+                  --action install --eula accept -s
+              then
+                MKL_READY=1
+                break
+              fi
+              if [[ -f /opt/intel/oneapi/mkl/latest/lib/intel64/libmkl_core.so ]]; then
+                echo "Intel MKL files are present after a nonzero installer exit"
+                MKL_READY=1
+                break
+              fi
+              sleep 10
+            done
+            if [[ "$MKL_READY" != "1" ]]; then
+              echo "Intel MKL installation failed after 3 attempts"
+              exit 1
+            fi
             source /opt/intel/oneapi/setvars.sh
             echo "MKLROOT=/opt/intel/oneapi/mkl/latest" >> $GITHUB_ENV
             echo "LD_LIBRARY_PATH=/opt/intel/oneapi/compiler/latest/linux/compiler/lib/intel64_lin" >> $GITHUB_ENV
@@ -284,7 +326,7 @@ jobs:
           fi
           retry 5 uv pip install --python "$BUILD_PY" scikit-build-core numpy swig Cython pybind11
           if [[ "$RUNNER_OS" == "Linux" ]]; then
-            retry 5 uv pip install --python "$BUILD_PY" auditwheel
+            retry 5 uv pip install --python "$BUILD_PY" auditwheel "patchelf>=0.14.5"
           elif [[ "$RUNNER_OS" == "macOS" ]]; then
             retry 5 uv pip install --python "$BUILD_PY" delocate
           else
@@ -314,9 +356,25 @@ jobs:
 
       - name: Build packages
         run: |
+          retry() {
+            local attempts=$1
+            shift
+            local n=1
+            while true; do
+              "$@" && break
+              if [[ $n -ge $attempts ]]; then
+                echo "Command failed after $n attempts: $*"
+                return 1
+              fi
+              echo "Command failed (attempt $n/$attempts). Retrying in 10s: $*"
+              sleep 10
+              n=$((n + 1))
+            done
+          }
+
           # Build core (platform independent)
           cd packages/leann-core
-          uv build
+          retry 3 uv build
           cd ../..
 
           # Build HNSW backend
@@ -329,16 +387,14 @@ jobs:
             # macos-15-intel runs macOS 15, so target 15.0 (system libraries require it)
             if [[ "${{ matrix.os }}" == "macos-15-intel" ]]; then
               export MACOSX_DEPLOYMENT_TARGET=15.0
-            elif [[ "${{ matrix.os }}" == macos-14* ]]; then
-              export MACOSX_DEPLOYMENT_TARGET=14.0
             elif [[ "${{ matrix.os }}" == macos-15* ]]; then
               export MACOSX_DEPLOYMENT_TARGET=15.0
             elif [[ "${{ matrix.os }}" == macos-26* ]]; then
               export MACOSX_DEPLOYMENT_TARGET=26.0
             fi
-            uv build --wheel --python ${{ matrix.python }} --find-links ${GITHUB_WORKSPACE}/packages/leann-core/dist
+            retry 3 uv build --wheel --python ${{ matrix.python }} --find-links ${GITHUB_WORKSPACE}/packages/leann-core/dist
           else
-            uv build --wheel --python ${{ matrix.python }} --find-links ${GITHUB_WORKSPACE}/packages/leann-core/dist
+            retry 3 uv build --wheel --python ${{ matrix.python }} --find-links ${GITHUB_WORKSPACE}/packages/leann-core/dist
           fi
           cd ../..
 
@@ -352,27 +408,35 @@ jobs:
             # macos-15-intel runs macOS 15, so target 15.0 (system libraries require it)
             if [[ "${{ matrix.os }}" == "macos-15-intel" ]]; then
               export MACOSX_DEPLOYMENT_TARGET=15.0
-            elif [[ "${{ matrix.os }}" == macos-14* ]]; then
-              export MACOSX_DEPLOYMENT_TARGET=14.0
             elif [[ "${{ matrix.os }}" == macos-15* ]]; then
               export MACOSX_DEPLOYMENT_TARGET=15.0
             elif [[ "${{ matrix.os }}" == macos-26* ]]; then
               export MACOSX_DEPLOYMENT_TARGET=26.0
             fi
-            uv build --wheel --python ${{ matrix.python }} --find-links ${GITHUB_WORKSPACE}/packages/leann-core/dist
+            retry 3 uv build --wheel --python ${{ matrix.python }} --find-links ${GITHUB_WORKSPACE}/packages/leann-core/dist
           else
-            uv build --wheel --python ${{ matrix.python }} --find-links ${GITHUB_WORKSPACE}/packages/leann-core/dist
+            retry 3 uv build --wheel --python ${{ matrix.python }} --find-links ${GITHUB_WORKSPACE}/packages/leann-core/dist
           fi
           cd ../..
 
           # Build IVF backend (pure Python; depends on leann-core + faiss-cpu at install time)
           cd packages/leann-backend-ivf
-          uv build --wheel --python ${{ matrix.python }} --find-links ${GITHUB_WORKSPACE}/packages/leann-core/dist
+          retry 3 uv build --wheel --python ${{ matrix.python }} --find-links ${GITHUB_WORKSPACE}/packages/leann-core/dist
+          cd ../..
+
+          # Build GPU backends as thin Python wheels. Their CUDA runtime is supplied by
+          # the installed FlashLib dependency; compilation happens when those backends run.
+          cd packages/leann-backend-flashlib
+          retry 3 uv build --wheel --python ${{ matrix.python }}
+          cd ../..
+
+          cd packages/leann-backend-flashlib-ivf
+          retry 3 uv build --wheel --python ${{ matrix.python }}
           cd ../..
 
           # Build meta package (platform independent)
           cd packages/leann
-          uv build
+          retry 3 uv build
           cd ../..
 
       - name: Repair wheels (Linux)
@@ -404,9 +468,6 @@ jobs:
           if [[ "${{ matrix.os }}" == "macos-15-intel" ]]; then
             HNSW_TARGET="15.0"
             DISKANN_TARGET="15.0"
-          elif [[ "${{ matrix.os }}" == macos-14* ]]; then
-            HNSW_TARGET="14.0"
-            DISKANN_TARGET="14.0"
           elif [[ "${{ matrix.os }}" == macos-15* ]]; then
             HNSW_TARGET="15.0"
             DISKANN_TARGET="15.0"
@@ -517,14 +578,14 @@ jobs:
           fi
 
           # Install test dependency group only (avoids reinstalling project package)
-          uv pip install --python "$UV_PY" --group test
+          retry 5 uv pip install --python "$UV_PY" --group test
 
           # Install core wheel built in this job
           CORE_WHL=$(find packages/leann-core/dist -maxdepth 1 -name "*.whl" -print -quit)
           if [[ -n "$CORE_WHL" ]]; then
-            uv pip install --python "$UV_PY" "$CORE_WHL"
+            retry 5 uv pip install --python "$UV_PY" "$CORE_WHL"
           else
-            uv pip install --python "$UV_PY" packages/leann-core/dist/*.tar.gz
+            retry 5 uv pip install --python "$UV_PY" packages/leann-core/dist/*.tar.gz
           fi
 
           PY_TAG=$($UV_PY -c "import sys; print(f'cp{sys.version_info[0]}{sys.version_info[1]}')")
@@ -533,8 +594,6 @@ jobs:
             # macos-15-intel runs macOS 15, so target 15.0 (system libraries require it)
             if [[ "${{ matrix.os }}" == "macos-15-intel" ]]; then
               export MACOSX_DEPLOYMENT_TARGET=15.0
-            elif [[ "${{ matrix.os }}" == macos-14* ]]; then
-              export MACOSX_DEPLOYMENT_TARGET=14.0
             elif [[ "${{ matrix.os }}" == macos-15* ]]; then
               export MACOSX_DEPLOYMENT_TARGET=15.0
             elif [[ "${{ matrix.os }}" == macos-26* ]]; then
@@ -547,9 +606,9 @@ jobs:
             HNSW_WHL=$(find packages/leann-backend-hnsw/dist -maxdepth 1 -name "*-py3-*.whl" -print -quit)
           fi
           if [[ -n "$HNSW_WHL" ]]; then
-            uv pip install --python "$UV_PY" "$HNSW_WHL"
+            retry 5 uv pip install --python "$UV_PY" "$HNSW_WHL"
           else
-            uv pip install --python "$UV_PY" ./packages/leann-backend-hnsw
+            retry 5 uv pip install --python "$UV_PY" ./packages/leann-backend-hnsw
           fi
 
           DISKANN_WHL=$(find packages/leann-backend-diskann/dist -maxdepth 1 -name "*-${PY_TAG}-*.whl" -print -quit)
@@ -557,23 +616,23 @@ jobs:
             DISKANN_WHL=$(find packages/leann-backend-diskann/dist -maxdepth 1 -name "*-py3-*.whl" -print -quit)
           fi
           if [[ -n "$DISKANN_WHL" ]]; then
-            uv pip install --python "$UV_PY" "$DISKANN_WHL"
+            retry 5 uv pip install --python "$UV_PY" "$DISKANN_WHL"
           else
-            uv pip install --python "$UV_PY" ./packages/leann-backend-diskann
+            retry 5 uv pip install --python "$UV_PY" ./packages/leann-backend-diskann
           fi
 
           IVF_WHL=$(find packages/leann-backend-ivf/dist -maxdepth 1 -name "*.whl" -print -quit)
           if [[ -n "$IVF_WHL" ]]; then
-            uv pip install --python "$UV_PY" "$IVF_WHL"
+            retry 5 uv pip install --python "$UV_PY" "$IVF_WHL"
           else
-            uv pip install --python "$UV_PY" ./packages/leann-backend-ivf
+            retry 5 uv pip install --python "$UV_PY" ./packages/leann-backend-ivf
           fi
 
           LEANN_WHL=$(find packages/leann/dist -maxdepth 1 -name "*.whl" -print -quit)
           if [[ -n "$LEANN_WHL" ]]; then
-            uv pip install --python "$UV_PY" "$LEANN_WHL"
+            retry 5 uv pip install --python "$UV_PY" "$LEANN_WHL"
           else
-            uv pip install --python "$UV_PY" packages/leann/dist/*.tar.gz
+            retry 5 uv pip install --python "$UV_PY" packages/leann/dist/*.tar.gz
           fi
 
       - name: Run tests with pytest
@@ -634,8 +693,24 @@ jobs:
 
       - name: Create virtual environment and install wheels
         run: |
+          retry() {
+            local attempts=$1
+            shift
+            local n=1
+            while true; do
+              "$@" && break
+              if [[ $n -ge $attempts ]]; then
+                echo "Command failed after $n attempts: $*"
+                return 1
+              fi
+              echo "Command failed (attempt $n/$attempts). Retrying in 10s: $*"
+              sleep 10
+              n=$((n + 1))
+            done
+          }
+
           # Use Python 3.13 explicitly (Arch has Python 3.14 which PyO3/tokenizers doesn't support yet)
-          uv python install 3.13
+          retry 5 uv python install 3.13
           uv venv --python 3.13
           source .venv/bin/activate || source .venv/Scripts/activate
           # Flatten artifact subdirectories into a single wheelhouse.
@@ -646,11 +721,11 @@ jobs:
 
           # Prefer wheels produced in this workflow run for our internal packages,
           # but still allow dependencies to be installed from the normal index.
-          uv pip install --find-links wheelhouse leann-core
-          uv pip install --find-links wheelhouse leann-backend-hnsw
-          uv pip install --find-links wheelhouse leann-backend-diskann
-          uv pip install --find-links wheelhouse leann-backend-ivf
-          uv pip install --find-links wheelhouse leann
+          retry 5 uv pip install --find-links wheelhouse leann-core
+          retry 5 uv pip install --find-links wheelhouse leann-backend-hnsw
+          retry 5 uv pip install --find-links wheelhouse leann-backend-diskann
+          retry 5 uv pip install --find-links wheelhouse leann-backend-ivf
+          retry 5 uv pip install --find-links wheelhouse leann
 
       - name: Import & tiny runtime check
         env:
@@ -659,14 +734,36 @@ jobs:
         run: |
           source .venv/bin/activate || source .venv/Scripts/activate
           python - <<'PY'
+          import numpy as np
           import leann
           import leann_backend_hnsw as h
           import leann_backend_diskann as d
           import leann_backend_ivf as ivf
           from leann import LeannBuilder, LeannSearcher
-          b = LeannBuilder(backend_name="hnsw")
+
+          b = LeannBuilder(
+              backend_name="hnsw",
+              dimensions=2,
+              is_compact=False,
+              is_recompute=False,
+          )
           b.add_text("hello arch")
-          b.build_index("arch_demo.leann")
-          s = LeannSearcher("arch_demo.leann")
-          print("search:", s.search("hello", top_k=1))
+          b.build_index_from_arrays(
+              "arch_demo.leann",
+              ["0"],
+              np.asarray([[1.0, 0.0]], dtype=np.float32),
+          )
+
+          with LeannSearcher(
+              "arch_demo.leann",
+              recompute_embeddings=False,
+              enable_warmup=False,
+          ) as s:
+              s.backend_impl.compute_query_embedding = lambda *args, **kwargs: np.asarray(
+                  [[1.0, 0.0]], dtype=np.float32
+              )
+              result = s.search("hello", top_k=1)
+
+          assert result and result[0].text == "hello arch"
+          print("arch smoke ok")
           PY

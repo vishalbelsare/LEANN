@@ -8,7 +8,6 @@ import logging
 import os
 import pickle
 import re
-import subprocess
 import time
 import warnings
 from abc import ABC, abstractmethod
@@ -17,18 +16,95 @@ from pathlib import Path
 from typing import Any, Literal, Optional, Union
 
 import numpy as np
-from leann_backend_hnsw.convert_to_csr import prune_hnsw_embeddings_inplace
 
 from leann.interactive_utils import create_api_session
 from leann.interface import LeannBackendSearcherInterface
 
 from .chat import get_llm
 from .embedding_server_manager import EmbeddingServerManager
+from .index_offsets import load_offset_map
 from .interface import LeannBackendFactoryInterface
 from .metadata_filter import MetadataFilterEngine
-from .registry import BACKEND_REGISTRY
+from .registry import BACKEND_REGISTRY, autodiscover_backends
 
 logger = logging.getLogger(__name__)
+
+_EMBEDDINGS_PICKLE_GLOBALS = {
+    ("numpy", "dtype"),
+    ("numpy", "ndarray"),
+    ("numpy.core.multiarray", "_reconstruct"),
+    ("numpy.core.multiarray", "scalar"),
+    ("numpy.core.numeric", "_frombuffer"),
+    ("numpy._core.multiarray", "_reconstruct"),
+    ("numpy._core.multiarray", "scalar"),
+    ("numpy._core.numeric", "_frombuffer"),
+}
+
+
+class _EmbeddingsUnpickler(pickle.Unpickler):
+    def find_class(self, module: str, name: str):
+        if (module, name) in _EMBEDDINGS_PICKLE_GLOBALS:
+            return super().find_class(module, name)
+        raise pickle.UnpicklingError(
+            f"Global object {module}.{name} is not allowed in an embeddings file"
+        )
+
+    def persistent_load(self, pid):
+        raise pickle.UnpicklingError("Persistent references are not allowed in an embeddings file")
+
+
+def _load_embeddings_pickle(path: str) -> tuple[Any, np.ndarray]:
+    with open(path, "rb") as handle:
+        data = _EmbeddingsUnpickler(handle).load()
+
+    if not isinstance(data, tuple) or len(data) != 2:
+        raise ValueError(
+            f"Invalid embeddings file format. Expected tuple with 2 elements, got {type(data)}"
+        )
+
+    ids, embeddings = data
+    if not isinstance(embeddings, np.ndarray):
+        raise ValueError(f"Expected embeddings to be numpy array, got {type(embeddings)}")
+    if embeddings.dtype.kind in {"O", "V"}:
+        raise ValueError("Embeddings must use a numeric dtype")
+    return ids, embeddings
+
+
+# Passage ID schemes recorded in <index>.meta.json["passage_id_scheme"].
+# - "sequential": today's default; IDs are str(insertion_index) (api.py:add_text).
+# - "content-hash": planned in #329; IDs are sha256(text)[:16], stable across
+#   file moves and reorderings.
+# Older indexes have no passage_id_scheme field — readers must default to
+# "sequential" when the key is absent. See #329 for the rollout plan.
+PASSAGE_ID_SCHEME_SEQUENTIAL = "sequential"
+PASSAGE_ID_SCHEME_CONTENT_HASH = "content-hash"
+
+_CJK_CHARACTERS = "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af"
+_CJK_RUN = re.compile(f"[{_CJK_CHARACTERS}]+")
+
+
+def _fts5_cjk_ngrams(match: re.Match[str]) -> str:
+    """Expand a CJK run into unigram and bigram tokens for SQLite FTS5."""
+    text = match.group()
+    tokens = " ".join([*text, *(text[i : i + 2] for i in range(len(text) - 1))])
+    # Keep adjacent non-CJK words separate from the first and last n-grams.
+    return f" {tokens} "
+
+
+def _fts5_cjk_query(query: str) -> str:
+    """Build a safe FTS5 query that requires every CJK bigram in each term."""
+    # Unicode \w includes CJK, so exclude it from the non-CJK alternative.
+    tokens = re.findall(rf"[{_CJK_CHARACTERS}]+|[^\W{_CJK_CHARACTERS}]+", query.lower())
+    terms = []
+    for token in tokens:
+        if _CJK_RUN.fullmatch(token):
+            ngrams = (
+                [token] if len(token) == 1 else [token[i : i + 2] for i in range(len(token) - 1)]
+            )
+            terms.append("(" + " AND ".join(f'"{ngram}"' for ngram in ngrams) + ")")
+        else:
+            terms.append(f'"{token}"')
+    return " OR ".join(terms)
 
 
 def get_registered_backends() -> list[str]:
@@ -203,11 +279,10 @@ class PassageManager:
             if not Path(index_file).exists():
                 raise FileNotFoundError(f"Passage index file not found: {index_file}")
 
-            with open(index_file, "rb") as f:
-                offset_map: dict[str, int] = pickle.load(f)
-                self.offset_maps[passage_file] = offset_map
-                self.passage_files[passage_file] = passage_file
-                self._total_count += len(offset_map)
+            offset_map = load_offset_map(index_file)
+            self.offset_maps[passage_file] = offset_map
+            self.passage_files[passage_file] = passage_file
+            self._total_count += len(offset_map)
 
     def get_passage(self, passage_id: str) -> dict[str, Any]:
         # Fast path: check each shard map (there are typically few shards).
@@ -313,15 +388,18 @@ class Fts5BM25Index(BM25Index):
         ")"
     )
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, cjk_ngrams: Optional[bool] = None):
         self._db_path = db_path
         self._conn: Optional[Any] = None
+        self._cjk_ngrams = cjk_ngrams
 
     def _connect(self):
         import sqlite3
 
         if self._conn is None:
             self._conn = sqlite3.connect(self._db_path)
+            if self._cjk_ngrams is None:
+                self._cjk_ngrams = bool(self._conn.execute("PRAGMA user_version").fetchone()[0])
         return self._conn
 
     def fit(self, documents: list[dict[str, Any]]) -> None:
@@ -330,25 +408,57 @@ class Fts5BM25Index(BM25Index):
         # Fresh DB every fit — fit() is a one-shot bulk-load.
         if os.path.exists(self._db_path):
             os.unlink(self._db_path)
+        if self._cjk_ngrams is None:
+            self._cjk_ngrams = True
         conn = sqlite3.connect(self._db_path)
         try:
             conn.execute(self._SCHEMA)
+            conn.execute(f"PRAGMA user_version = {int(self._cjk_ngrams)}")
             conn.executemany(
                 "INSERT INTO bm25_passages(id, text) VALUES (?, ?)",
-                ((d["id"], d.get("text", "")) for d in documents),
+                (
+                    (
+                        d["id"],
+                        _CJK_RUN.sub(_fts5_cjk_ngrams, d.get("text", ""))
+                        if self._cjk_ngrams
+                        else d.get("text", ""),
+                    )
+                    for d in documents
+                ),
             )
             conn.commit()
         finally:
             conn.close()
 
-    def search(self, query: str, top_k: int = 5) -> list["SearchResult"]:
-        # Strip punctuation, lowercase, OR the terms together. Avoids FTS5
-        # query syntax surprises (`:`, `*`, etc.) for natural-language queries.
-        terms = re.sub(r"[^\w\s]", "", query).lower().split()
-        if not terms:
-            return []
-        fts5_query = " OR ".join(terms)
+    def update(self, remove_ids: list[str], documents: list[dict[str, Any]]) -> None:
+        """Delete passages by ID and insert new ones, tokenized the way fit() chose."""
         conn = self._connect()
+        conn.executemany("DELETE FROM bm25_passages WHERE id = ?", ((pid,) for pid in remove_ids))
+        conn.executemany(
+            "INSERT INTO bm25_passages(id, text) VALUES (?, ?)",
+            (
+                (
+                    d["id"],
+                    _CJK_RUN.sub(_fts5_cjk_ngrams, d.get("text", ""))
+                    if self._cjk_ngrams
+                    else d.get("text", ""),
+                )
+                for d in documents
+            ),
+        )
+        conn.commit()
+
+    def search(self, query: str, top_k: int = 5) -> list["SearchResult"]:
+        # Expand CJK terms to the same n-grams used at index time. Older
+        # databases retain their legacy query behaviour via PRAGMA user_version.
+        conn = self._connect()
+        if self._cjk_ngrams:
+            fts5_query = _fts5_cjk_query(query)
+        else:
+            terms = re.sub(r"[^\w\s]", "", query).lower().split()
+            fts5_query = " OR ".join(terms)
+        if not fts5_query:
+            return []
         rows = conn.execute(
             "SELECT id, -bm25(bm25_passages) AS score "
             "FROM bm25_passages WHERE bm25_passages MATCH ? "
@@ -370,12 +480,13 @@ class LeannBuilder:
     def __init__(
         self,
         backend_name: str,
-        embedding_model: str = "facebook/contriever",
+        embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2",
         dimensions: Optional[int] = None,
         embedding_mode: str = "sentence-transformers",
         embedding_options: Optional[dict[str, Any]] = None,
         prebuild_bm25: bool = False,
         bm25_backend: str = "fts5",
+        passage_id_scheme: str = PASSAGE_ID_SCHEME_SEQUENTIAL,
         **backend_kwargs,
     ):
         if bm25_backend != "fts5":
@@ -383,6 +494,16 @@ class LeannBuilder:
             bm25_backend = "fts5"
         self.bm25_backend = bm25_backend
         self.prebuild_bm25 = prebuild_bm25 or bm25_backend == "fts5"
+        if passage_id_scheme not in (
+            PASSAGE_ID_SCHEME_SEQUENTIAL,
+            PASSAGE_ID_SCHEME_CONTENT_HASH,
+        ):
+            raise ValueError(
+                f"Unknown passage_id_scheme: {passage_id_scheme!r}. "
+                f"Expected one of: {PASSAGE_ID_SCHEME_SEQUENTIAL!r}, "
+                f"{PASSAGE_ID_SCHEME_CONTENT_HASH!r}."
+            )
+        self.passage_id_scheme = passage_id_scheme
         self.backend_name = backend_name
         # Normalize incompatible combinations early (for consistent metadata)
         if backend_name == "hnsw":
@@ -477,10 +598,30 @@ class LeannBuilder:
         self.backend_kwargs = backend_kwargs
         self.chunks: list[dict[str, Any]] = []
 
+    def _generate_passage_id(self, text: str) -> str:
+        """Generate a passage ID per the configured scheme.
+
+        sequential: str(insertion index) — fast, position-dependent, current default.
+        content-hash: sha256(text)[:16] — content-stable, dedup-friendly across
+        file moves and reorderings. See #329 for the design.
+        """
+        if self.passage_id_scheme == PASSAGE_ID_SCHEME_CONTENT_HASH:
+            import hashlib
+
+            return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+        return str(len(self.chunks))
+
     def add_text(self, text: str, metadata: Optional[dict[str, Any]] = None):
         if metadata is None:
             metadata = {}
-        passage_id = metadata.get("id", str(len(self.chunks)))
+        # An explicit ID is honoured even when it is falsy -- integer dataset IDs start
+        # at 0 -- and is stored as a string, because PassageManager keys offsets by the
+        # same string the backend hands back for a label.
+        explicit_id = metadata.get("id")
+        if explicit_id is None or str(explicit_id) == "":
+            passage_id = self._generate_passage_id(text)
+        else:
+            passage_id = str(explicit_id)
         chunk_data = {"id": passage_id, "text": text, "metadata": metadata}
         self.chunks.append(chunk_data)
 
@@ -570,12 +711,13 @@ class LeannBuilder:
         builder_instance.build(embeddings, string_ids, index_path, **current_backend_kwargs)
         leann_meta_path = index_dir / f"{index_name}.meta.json"
         meta_data = {
-            "version": "1.0",
+            "version": "1.1",
             "backend_name": self.backend_name,
             "embedding_model": self.embedding_model,
             "dimensions": self.dimensions,
             "backend_kwargs": self.backend_kwargs,
             "embedding_mode": self.embedding_mode,
+            "passage_id_scheme": self.passage_id_scheme,
             "passage_sources": [
                 {
                     "type": "jsonl",
@@ -629,16 +771,21 @@ class LeannBuilder:
 
         Args:
             index_path: Path where the index will be saved
-            ids: List of document IDs (will be converted to strings)
+            ids: Document IDs in embedding order. Converted to strings and used as
+                passage IDs even when add_text() assigned different IDs; chunk metadata
+                is preserved.
             embeddings: numpy array of shape (n_documents, embedding_dim)
 
         Raises:
-            ValueError: If ids and embeddings counts don't match, or dimension mismatch
+            ValueError: If IDs are duplicated, counts don't match, or dimensions differ
         """
         if len(ids) != embeddings.shape[0]:
             raise ValueError(
                 f"Mismatch between number of IDs ({len(ids)}) and embeddings ({embeddings.shape[0]})"
             )
+        string_ids = [str(id_val) for id_val in ids]
+        if len(string_ids) != len(set(string_ids)):
+            raise ValueError("Document IDs must be unique after conversion to strings")
 
         # Validate/set dimensions
         embedding_dim = embeddings.shape[1]
@@ -656,15 +803,18 @@ class LeannBuilder:
             # If no text chunks provided, create placeholder text entries
             if not self.chunks:
                 logger.info("No text chunks provided, creating placeholder entries...")
-                for id_val in ids:
+                for id_val in string_ids:
                     self.add_text(
                         f"Document {id_val}",
-                        metadata={"id": str(id_val), "from_embeddings": True},
+                        metadata={"id": id_val, "from_embeddings": True},
                     )
             else:
                 raise ValueError(
                     f"Number of text chunks ({len(self.chunks)}) doesn't match number of embeddings ({len(ids)})"
                 )
+
+        for chunk, string_id in zip(self.chunks, string_ids):
+            chunk["id"] = string_id
 
         # Build file structure
         path = Path(index_path)
@@ -695,7 +845,6 @@ class LeannBuilder:
             pickle.dump(offset_map, f)
 
         # Build the vector index using precomputed embeddings
-        string_ids = [str(id_val) for id_val in ids]
         # Persist ID map (order == embeddings order)
         try:
             idmap_file = (
@@ -714,12 +863,13 @@ class LeannBuilder:
         # Create metadata file
         leann_meta_path = index_dir / f"{index_name}.meta.json"
         meta_data = {
-            "version": "1.0",
+            "version": "1.1",
             "backend_name": self.backend_name,
             "embedding_model": self.embedding_model,
             "dimensions": self.dimensions,
             "backend_kwargs": self.backend_kwargs,
             "embedding_mode": self.embedding_mode,
+            "passage_id_scheme": self.passage_id_scheme,
             "passage_sources": [
                 {
                     "type": "jsonl",
@@ -757,20 +907,7 @@ class LeannBuilder:
             index_path: Path where the index will be saved
             embeddings_file: Path to pickle file containing (ids, embeddings) tuple
         """
-        # Load pre-computed embeddings
-        with open(embeddings_file, "rb") as f:
-            data = pickle.load(f)
-
-        if not isinstance(data, tuple) or len(data) != 2:
-            raise ValueError(
-                f"Invalid embeddings file format. Expected tuple with 2 elements, got {type(data)}"
-            )
-
-        ids, embeddings = data
-
-        if not isinstance(embeddings, np.ndarray):
-            raise ValueError(f"Expected embeddings to be numpy array, got {type(embeddings)}")
-
+        ids, embeddings = _load_embeddings_pickle(embeddings_file)
         self.build_index_from_arrays(index_path, ids, embeddings)
 
     @staticmethod
@@ -797,6 +934,26 @@ class LeannBuilder:
         offset_map.update(new_offset_map)
         with open(offset_file, "wb") as f:
             pickle.dump(offset_map, f)
+
+    @staticmethod
+    def _update_bm25(
+        meta: dict[str, Any],
+        index_dir: Path,
+        remove_ids: list[str],
+        chunks: list[dict[str, Any]],
+    ) -> None:
+        """Apply an update's removals and additions to the index's FTS5 BM25 artifact."""
+        db_name = meta.get("bm25_db")
+        if meta.get("bm25_backend") != "fts5" or not db_name:
+            return
+        db_path = index_dir / db_name
+        if not db_path.exists():
+            return
+        bm25 = Fts5BM25Index(str(db_path))
+        try:
+            bm25.update(remove_ids, chunks)
+        finally:
+            bm25.close()
 
     def update_index(self, index_path: str, remove_passage_ids: Optional[list[str]] = None) -> None:
         """Append new passages and vectors to an existing index (HNSW or IVF).
@@ -828,9 +985,9 @@ class LeannBuilder:
                 f"Index was built with backend '{backend_name}', cannot update with '{self.backend_name}'."
             )
 
-        with open(offset_file, "rb") as f:
-            offset_map: dict[str, int] = pickle.load(f)
+        offset_map = load_offset_map(offset_file)
         existing_ids = set(offset_map.keys())
+        removed_ids: list[str] = []
 
         # IVF: optional delete (for reindex / file-change: remove then re-insert)
         if remove_passage_ids and backend_name == "ivf":
@@ -852,6 +1009,7 @@ class LeannBuilder:
             for pid in remove_passage_ids:
                 offset_map.pop(pid, None)
             existing_ids -= set(remove_passage_ids)
+            removed_ids = list(remove_passage_ids)
 
             # Compact passages.jsonl: rewrite keeping only entries in offset_map
             self._compact_passages(passages_file, offset_file, offset_map)
@@ -860,6 +1018,7 @@ class LeannBuilder:
             meta["total_passages"] = len(offset_map)
             with open(meta_path, "w", encoding="utf-8") as f:
                 json.dump(meta, f, indent=2)
+            self._update_bm25(meta, index_dir, removed_ids, [])
             self.chunks.clear()
             return
 
@@ -874,10 +1033,12 @@ class LeannBuilder:
         distance_metric = meta_backend_kwargs.get(
             "distance_metric", self.backend_kwargs.get("distance_metric", "mips")
         ).lower()
+        # The metadata records whether the index file keeps its embeddings, and HNSWSearcher
+        # opens the file by that record. This builder's is_recompute (``leann build`` passes
+        # --recompute, on by default) must not decide it: pruning an index recorded as unpruned
+        # leaves a file that every search crashes on.
         needs_recompute = bool(
-            meta.get("is_pruned")
-            or meta_backend_kwargs.get("is_recompute")
-            or self.backend_kwargs.get("is_recompute")
+            meta.get("is_pruned", meta_backend_kwargs.get("is_recompute", False))
         )
 
         valid_chunks: list[dict[str, Any]] = []
@@ -887,8 +1048,16 @@ class LeannBuilder:
                 continue
             metadata = chunk.setdefault("metadata", {})
             passage_id = chunk.get("id") or metadata.get("id")
-            if passage_id and passage_id in existing_ids:
+            # ``add_text()`` also stores a generated ID in ``chunk["id"]``, and under the
+            # sequential scheme that ID is this builder's insertion position -- it says
+            # nothing about the index being updated, so it must not be treated as taken.
+            positional_id = not metadata.get("id") and (
+                self.passage_id_scheme == PASSAGE_ID_SCHEME_SEQUENTIAL
+            )
+            if passage_id and not positional_id and passage_id in existing_ids:
                 raise ValueError(f"Passage ID '{passage_id}' already exists in the index.")
+            if positional_id:
+                chunk["id"] = None
             valid_chunks.append(chunk)
 
         if not valid_chunks:
@@ -896,8 +1065,19 @@ class LeannBuilder:
             meta["total_passages"] = len(offset_map)
             with open(meta_path, "w", encoding="utf-8") as f:
                 json.dump(meta, f, indent=2)
+            self._update_bm25(meta, index_dir, removed_ids, [])
             self.chunks.clear()
             return
+
+        next_id = 0
+        for chunk in valid_chunks:
+            if chunk["id"] is not None:
+                continue
+            while str(next_id) in existing_ids:
+                next_id += 1
+            chunk["id"] = str(next_id)
+            existing_ids.add(chunk["id"])
+            next_id += 1
 
         texts_to_embed = [chunk["text"] for chunk in valid_chunks]
         embeddings = compute_embeddings(
@@ -973,6 +1153,7 @@ class LeannBuilder:
                 with open(offset_file, "wb") as f:
                     pickle.dump(offset_map, f)
                 raise
+            self._update_bm25(meta, index_dir, removed_ids, valid_chunks)
             self.chunks.clear()
             return
 
@@ -1012,17 +1193,36 @@ class LeannBuilder:
         passage_meta_mode = meta.get("embedding_mode", self.embedding_mode)
         passage_provider_options = meta.get("embedding_options", self.embedding_options)
 
-        base_id = index.ntotal
-        for offset, chunk in enumerate(valid_chunks):
-            new_id = str(base_id + offset)
+        # New vectors get graph labels ntotal, ntotal + 1, ... The searcher and the embedding
+        # server map a label to its passage ID through ids.txt and use str(label) past its
+        # end. build_index() numbers chunks before it drops empty ones, so str(label) can
+        # already be another passage's ID. Give each new vector a free ID and record the
+        # label -> ID map for every label in ids.txt.
+        idmap_file = index_dir / f"{index_prefix}.ids.txt"
+        known_ids = (
+            idmap_file.read_text(encoding="utf-8").splitlines() if idmap_file.exists() else []
+        )
+        label_ids = [
+            known_ids[label] if label < len(known_ids) else str(label)
+            for label in range(index.ntotal)
+        ]
+        taken_ids = set(offset_map) | set(label_ids)
+        next_id = index.ntotal
+        for chunk in valid_chunks:
+            while str(next_id) in taken_ids:
+                next_id += 1
+            new_id = str(next_id)
+            next_id += 1
             chunk.setdefault("metadata", {})["id"] = new_id
             chunk["id"] = new_id
+            label_ids.append(new_id)
 
         # Append passages/offsets before we attempt index.add so the ZMQ server
         # can resolve newly assigned IDs during recompute. Keep rollback hooks
         # so we can restore files if the update fails mid-way.
         rollback_passages_size = passages_file.stat().st_size if passages_file.exists() else 0
         offset_map_backup = offset_map.copy()
+        idmap_backup = idmap_file.read_bytes() if idmap_file.exists() else None
 
         try:
             with open(passages_file, "a", encoding="utf-8") as f:
@@ -1042,6 +1242,8 @@ class LeannBuilder:
 
             with open(offset_file, "wb") as f:
                 pickle.dump(offset_map, f)
+            with open(idmap_file, "w", encoding="utf-8") as f:
+                f.writelines(f"{passage_id}\n" for passage_id in label_ids)
 
             server_manager: Optional[EmbeddingServerManager] = None
             server_started = False
@@ -1097,11 +1299,16 @@ class LeannBuilder:
             offset_map = offset_map_backup
             with open(offset_file, "wb") as f:
                 pickle.dump(offset_map, f)
+            if idmap_backup is None:
+                idmap_file.unlink(missing_ok=True)
+            else:
+                idmap_file.write_bytes(idmap_backup)
             raise
 
         meta["total_passages"] = len(offset_map)
         with open(meta_path, "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2)
+        self._update_bm25(meta, index_dir, [], valid_chunks)
 
         logger.info(
             "Appended %d passages to index '%s'. New total: %d",
@@ -1113,6 +1320,8 @@ class LeannBuilder:
         self.chunks.clear()
 
         if needs_recompute:
+            from leann_backend_hnsw.convert_to_csr import prune_hnsw_embeddings_inplace
+
             prune_hnsw_embeddings_inplace(str(index_file))
 
 
@@ -1176,6 +1385,17 @@ class LeannSearcher:
             index_path, **final_kwargs
         )
         self.bm25_scorer: Optional[BM25Index] = None
+
+        # Surface the index's passage ID scheme so callers can introspect.
+        # Older indexes (pre-#330) don't record this field — they're sequential.
+        self.passage_id_scheme: str = self.meta_data.get(
+            "passage_id_scheme", PASSAGE_ID_SCHEME_SEQUENTIAL
+        )
+
+        # Optional query log path: set via LEANN_QUERY_LOG=<path>. When set, each
+        # search appends a JSON line containing the query, embedding (if computed),
+        # top_k, and result IDs/scores. Useful for offline benchmark replay.
+        self._query_log_path: Optional[str] = os.environ.get("LEANN_QUERY_LOG") or None
 
         # Optional one-shot warmup at construction time to hide cold-start latency.
         if self._warmup:
@@ -1248,9 +1468,10 @@ class LeannSearcher:
             )
             vector_weight = kwargs.pop("gemma")
 
-        # Handle grep search
+        # Handle grep search. Grep scans every passage, so metadata filters
+        # run before top_k instead of on a pre-truncated candidate list.
         if use_grep:
-            return self._grep_search(query, top_k)
+            return self._grep_search(query, top_k, metadata_filters)
 
         logger.info("🔍 LeannSearcher.search() called:")
         logger.info(f"  Query: '{query}'")
@@ -1262,13 +1483,19 @@ class LeannSearcher:
         # Use PassageManager length (sum of shard sizes) to avoid
         # depending on a massive combined map
         total_docs = len(self.passage_manager)
-        original_top_k = top_k
+        # A widened re-search (below) passes the caller's real top_k down so the
+        # target stays fixed while the candidate pool grows.
+        requested_top_k = kwargs.pop("_requested_top_k", None)
+        original_top_k = top_k if requested_top_k is None else requested_top_k
         if top_k > total_docs:
             top_k = total_docs
             logger.warning(
                 f"  ⚠️  Requested top_k ({original_top_k}) exceeds total documents ({total_docs})"
             )
             logger.warning(f"  ✅ Auto-adjusted top_k to {top_k} to match available documents")
+
+        # Initialize so it's in scope for the query-log path even when only BM25 runs.
+        query_embedding: Optional[np.ndarray] = None
 
         # Handle pure keyword search
         if vector_weight == 0.0:
@@ -1304,7 +1531,6 @@ class LeannSearcher:
                     daemon_ttl_seconds=self._daemon_ttl_seconds,
                     **kwargs,
                 )
-                del expected_zmq_port
             zmq_time = time.time() - start_time
             logger.info(f"  Launching server time: {zmq_time} seconds")
 
@@ -1424,15 +1650,71 @@ class LeannSearcher:
         # Apply metadata filters if specified
         if metadata_filters:
             logger.info(f"  🔍 Applying metadata filters: {metadata_filters}")
+            fetched = len(enriched_results)
             enriched_results = self.passage_manager.filter_search_results(
                 enriched_results, metadata_filters
             )
+            # Filters run after the backend search, so asking the backend for only
+            # top_k candidates leaves fewer than top_k (often zero) matches whenever
+            # the best-ranked passages fail the filter. Widen the candidate pool
+            # until top_k passages match or every passage has been considered.
+            if len(enriched_results) < original_top_k and fetched >= top_k and top_k < total_docs:
+                logger.info(
+                    f"  Only {len(enriched_results)} of {original_top_k} results matched "
+                    f"the filters among the top {top_k}; widening the candidate pool"
+                )
+                return self.search(
+                    query,
+                    top_k=min(total_docs, top_k * 4),
+                    complexity=complexity,
+                    beam_width=beam_width,
+                    prune_ratio=prune_ratio,
+                    recompute_embeddings=recompute_embeddings,
+                    pruning_strategy=pruning_strategy,
+                    expected_zmq_port=expected_zmq_port,
+                    metadata_filters=metadata_filters,
+                    batch_size=batch_size,
+                    vector_weight=vector_weight,
+                    provider_options=provider_options,
+                    _requested_top_k=original_top_k,
+                    **kwargs,
+                )[:original_top_k]
 
         # Define color codes outside the loop for final message
         GREEN = "\033[92m"
         RESET = "\033[0m"
         logger.info(f"  {GREEN}✓ Final enriched results: {len(enriched_results)} passages{RESET}")
+
+        if self._query_log_path:
+            self._log_query(query, query_embedding, top_k, enriched_results)
+
         return enriched_results
+
+    def _log_query(
+        self,
+        query: str,
+        query_embedding: Optional[np.ndarray],
+        top_k: int,
+        results: list[SearchResult],
+    ) -> None:
+        """Append a JSONL line to LEANN_QUERY_LOG for later benchmark replay."""
+        path = self._query_log_path
+        if path is None:
+            return
+        entry: dict[str, Any] = {
+            "ts": time.time(),
+            "query": query,
+            "top_k": top_k,
+            "results": [{"id": r.id, "score": r.score} for r in results],
+        }
+        if query_embedding is not None:
+            entry["embedding"] = query_embedding.flatten().tolist()
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                json.dump(entry, f)
+                f.write("\n")
+        except Exception as exc:
+            logger.warning(f"Failed to append to query log {path}: {exc}")
 
     def _init_bm25(self) -> None:
         """Initialize a BM25Index, preferring a build-time artifact when present."""
@@ -1498,65 +1780,56 @@ class LeannSearcher:
             raise RuntimeError("BM25 scorer failed to initialize")
         return scorer.search(query, top_k)
 
-    def _find_jsonl_file(self) -> Optional[str]:
-        """Find the .jsonl file containing raw passages for grep search"""
-        index_path = Path(self.meta_path_str).parent
-        potential_files = [
-            index_path / "documents.leann.passages.jsonl",
-            index_path.parent / "documents.leann.passages.jsonl",
-        ]
+    def _passage_jsonl_files(self) -> list[str]:
+        """Return the passage JSONL shards that exist on disk."""
+        # PassageManager resolves these from the index metadata; a recorded shard
+        # may have no JSONL on disk.
+        shards: list[str] = []
+        for passage_file in self.passage_manager.passage_files.values():
+            if Path(passage_file).exists():
+                shards.append(passage_file)
+            else:
+                logger.warning(f"Passage file missing: {passage_file}")
+        return shards
 
-        for file_path in potential_files:
-            if file_path.exists():
-                return str(file_path)
-        return None
-
-    def _grep_search(self, query: str, top_k: int = 5) -> list[SearchResult]:
-        """Perform grep-based search on raw passages"""
-        jsonl_file = self._find_jsonl_file()
-        if not jsonl_file:
+    def _grep_search(
+        self,
+        query: str,
+        top_k: int = 5,
+        metadata_filters: Optional[dict[str, dict[str, Union[str, int, float, bool, list]]]] = None,
+    ) -> list[SearchResult]:
+        """Search the decoded passage text for a case-insensitive literal query."""
+        jsonl_files = self._passage_jsonl_files()
+        if not jsonl_files:
             raise FileNotFoundError("No .jsonl passages file found for grep search")
 
-        try:
-            cmd = ["grep", "-i", "-n", query, jsonl_file]
-            result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        normalized_query = query.lower()
+        matches = []
+        for jsonl_file in jsonl_files:
+            with open(jsonl_file, encoding="utf-8") as passage_file:
+                for line_number, line in enumerate(passage_file, start=1):
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
 
-            if result.returncode == 1:
-                return []
-            elif result.returncode != 0:
-                raise RuntimeError(f"Grep failed: {result.stderr}")
-
-            matches = []
-            for line in result.stdout.strip().split("\n"):
-                if not line:
-                    continue
-                parts = line.split(":", 1)
-                if len(parts) != 2:
-                    continue
-
-                try:
-                    data = json.loads(parts[1])
                     text = data.get("text", "")
-                    score = text.lower().count(query.lower())
-
-                    matches.append(
-                        SearchResult(
-                            id=data.get("id", parts[0]),
-                            text=text,
-                            metadata=data.get("metadata", {}),
-                            score=float(score),
+                    score = text.lower().count(normalized_query)
+                    if score:
+                        matches.append(
+                            SearchResult(
+                                id=data.get("id", str(line_number)),
+                                text=text,
+                                metadata=data.get("metadata", {}),
+                                score=float(score),
+                            )
                         )
-                    )
-                except json.JSONDecodeError:
-                    continue
 
-            matches.sort(key=lambda x: x.score, reverse=True)
-            return matches[:top_k]
+        if metadata_filters:
+            matches = self.passage_manager.filter_search_results(matches, metadata_filters)
 
-        except FileNotFoundError:
-            raise RuntimeError(
-                "grep command not found. Please install grep or use semantic search."
-            )
+        matches.sort(key=lambda x: x.score, reverse=True)
+        return matches[:top_k]
 
     def cleanup(self):
         """Explicitly cleanup embedding server and backend index resources.
@@ -1713,3 +1986,9 @@ class LeannChat:
             self.cleanup()
         except Exception:
             pass
+
+
+# Register installed ``leann-backend-*`` packages. This used to live in
+# ``leann/__init__.py``; it runs here so that anything importing ``leann.api``
+# (directly or through the lazy package attributes) still sees every backend.
+autodiscover_backends()

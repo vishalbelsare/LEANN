@@ -52,7 +52,7 @@ Based on our experience developing LEANN, embedding models fall into three categ
 ### Quick Start: Cloud and Local Embedding Options
 
 **OpenAI Embeddings (Fastest Setup)**
-For immediate testing without local model downloads(also if you [do not have GPU](https://github.com/yichuan-w/LEANN/issues/43) and do not care that much about your document leak, you should use this, we compute the embedding and recompute using openai API):
+For immediate testing without local model downloads(also if you [do not have GPU](https://github.com/StarTrail-org/LEANN/issues/43) and do not care that much about your document leak, you should use this, we compute the embedding and recompute using openai API):
 ```bash
 # Set OpenAI embeddings (requires OPENAI_API_KEY)
 --embedding-mode openai --embedding-model text-embedding-3-small
@@ -102,6 +102,30 @@ export LEANN_OLLAMA_HOST="http://localhost:11434"   # falls back to OLLAMA_HOST 
 
 LEANN also recognises `LEANN_LOCAL_LLM_HOST` (highest priority), `LEANN_OPENAI_BASE_URL`, and `LOCAL_OPENAI_BASE_URL`, so existing scripts continue to work.
 
+### Embedding Server Bind Address
+
+The backend embedding servers (HNSW and DiskANN) listen on `127.0.0.1` by
+default, so an index build or search does not expose an embedding endpoint to
+the rest of the network. Override the bind address only when something outside
+the machine genuinely needs to reach it — a container sidecar, or a searcher on
+another host:
+
+```bash
+# Listen on every interface (containers, cross-host setups)
+export LEANN_EMBEDDING_SERVER_HOST="0.0.0.0"
+
+# Or bind one specific interface
+export LEANN_EMBEDDING_SERVER_HOST="10.0.0.5"
+
+# IPv6 works too; brackets are added automatically
+export LEANN_EMBEDDING_SERVER_HOST="::1"
+```
+
+The server speaks an unauthenticated ZMQ REP protocol, so anything that can
+reach the port can request embeddings. Prefer the loopback default, and if you
+must widen it, restrict access at the firewall or container network rather than
+exposing the port publicly.
+
 ### Passing Hosts Per Command
 
 ```bash
@@ -120,6 +144,14 @@ leann ask my-notes \
   --api-base http://localhost:1234/v1 \
   --api-key local-dev-key
 
+# Query a local Rapid-MLX server (Apple Silicon)
+# Start it first: rapid-mlx serve qwen3.5-4b-4bit --port 8000
+leann ask my-notes \
+  --llm openai \
+  --model qwen3.5-4b-4bit \
+  --api-base http://localhost:8000/v1 \
+  --api-key local
+
 # Query an Ollama instance running on another box
 leann ask my-notes \
   --llm ollama \
@@ -133,7 +165,7 @@ leann ask my-notes \
 - Configure router or cloud provider port forwarding.
 - Tunnel traffic through tools like `tailscale`, `cloudflared`, or `ssh -R`.
 
-When you set these options while building an index, LEANN stores them in `meta.json`. Any subsequent `leann ask` or searcher process automatically reuses the same provider settings – even when we spawn background embedding servers. This makes the “server without GPU talking to my local workstation” workflow from [issue #80](https://github.com/yichuan-w/LEANN/issues/80#issuecomment-2287230548) work out-of-the-box.
+When you set these options while building an index, LEANN stores them in `meta.json`. Any subsequent `leann ask` or searcher process automatically reuses the same provider settings – even when we spawn background embedding servers. This makes the “server without GPU talking to my local workstation” workflow from [issue #80](https://github.com/StarTrail-org/LEANN/issues/80#issuecomment-2287230548) work out-of-the-box.
 
 **Tip:** If your runtime does not require an API key (many local stacks don’t), leave `--api-key` unset. LEANN will skip injecting credentials.
 
@@ -315,6 +347,22 @@ leann build my-docs \
 - **Pros**: Free tier available, huge model selection, direct model loading (vs Ollama's server-based approach)
 - **Cons**: More complex initial setup
 - **Models**: `Qwen/Qwen3-1.7B-FP8`
+
+**LiteLLM** (`--llm litellm`)
+- **Pros**: One provider for 100+ backends (OpenAI, Anthropic, Gemini, Bedrock, Vertex, Azure, Groq, OpenRouter, ...) via a single interface; the model prefix picks the backend
+- **Cons**: Requires the optional dependency (`pip install "leann-core[litellm]"`)
+- **Models**: prefix the model with its provider, e.g. `gpt-4o` (OpenAI), `anthropic/claude-haiku-4-5`, `gemini/gemini-3.5-flash-lite`, `openrouter/meta-llama/llama-3.1-70b-instruct`
+- **Credentials**: reads each provider's own env var automatically (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, ...). To route through a self-hosted LiteLLM proxy instead, pass `--api-base http://localhost:4000 --api-key <virtual-key>` (or set `LITELLM_BASE_URL` / `LITELLM_API_KEY`)
+- **Thinking Budget**: `--thinking-budget low/medium/high` maps to LiteLLM's unified `reasoning_effort` and is dropped for models that don't reason
+
+```bash
+# Ask via LiteLLM, routing to Anthropic (reads ANTHROPIC_API_KEY):
+leann ask my-docs --llm litellm --llm-model anthropic/claude-haiku-4-5
+
+# Or point at a self-hosted LiteLLM proxy:
+leann ask my-docs --llm litellm --llm-model gpt-4o \
+  --api-base http://localhost:4000 --api-key sk-my-virtual-key
+```
 
 ## Parameter Tuning Guide
 

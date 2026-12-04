@@ -7,6 +7,7 @@ operators for different data types including numbers, strings, booleans, and lis
 """
 
 import logging
+from decimal import Decimal, InvalidOperation
 from typing import Any, Optional, Union
 
 logger = logging.getLogger(__name__)
@@ -169,13 +170,15 @@ class MetadataFilterEngine:
         """Check if field value is in the expected list/collection."""
         if not isinstance(expected_value, (list, tuple, set)):
             raise ValueError("'in' operator requires a list, tuple, or set")
+        if isinstance(field_value, (list, tuple, set)):
+            return any(item in expected_value for item in field_value)
         return field_value in expected_value
 
     def _not_in(self, field_value: Any, expected_value: Any) -> bool:
         """Check if field value is not in the expected list/collection."""
         if not isinstance(expected_value, (list, tuple, set)):
             raise ValueError("'not_in' operator requires a list, tuple, or set")
-        return field_value not in expected_value
+        return not self._in(field_value, expected_value)
 
     # String operators
     def _contains(self, field_value: Any, expected_value: Any) -> bool:
@@ -221,7 +224,15 @@ class MetadataFilterEngine:
         try:
             # Try to convert both values to numbers for comparison
             if isinstance(field_value, str) and isinstance(expected_value, str):
-                # String comparison if both are strings
+                # Numeric metadata can also be stored as strings. Keep lexical
+                # ordering for dates and other strings that are not numbers.
+                try:
+                    field_decimal = Decimal(field_value)
+                    expected_decimal = Decimal(expected_value)
+                    if field_decimal.is_finite() and expected_decimal.is_finite():
+                        return compare_func(field_decimal, expected_decimal)
+                except InvalidOperation:
+                    pass
                 return compare_func(field_value, expected_value)
 
             # Numeric comparison - attempt to convert to float

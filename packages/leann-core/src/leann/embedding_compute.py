@@ -121,6 +121,13 @@ def get_model_token_limit(
         _token_limit_cache[cache_key] = limit
         return limit
 
+    # Local Hugging Face models (sentence-transformers) publish their sequence limit
+    if not base_url and "/" in model_name:
+        limit = _query_huggingface_seq_limit(model_name)
+        if limit:
+            _token_limit_cache[cache_key] = limit
+            return limit
+
     # Check partial matches for common patterns
     for known_model, registry_limit in EMBEDDING_MODEL_LIMITS.items():
         if known_model in base_model_name or base_model_name in known_model:
@@ -197,6 +204,31 @@ def truncate_to_token_limit(texts: list[str], token_limit: int) -> list[str]:
         )
 
     return truncated_texts
+
+
+def _query_huggingface_seq_limit(model_name: str) -> Optional[int]:
+    """
+    Read ``max_seq_length`` from a Hugging Face sentence-transformers repo.
+
+    Args:
+        model_name: Hugging Face repo id, e.g. ``sentence-transformers/all-MiniLM-L6-v2``
+
+    Returns:
+        Sequence limit in tokens if published, None otherwise
+    """
+    try:
+        from huggingface_hub import hf_hub_download
+
+        config_path = hf_hub_download(model_name, "sentence_bert_config.json")
+        with open(config_path, encoding="utf-8") as f:
+            limit = json.load(f).get("max_seq_length")
+        if isinstance(limit, int) and limit > 0:
+            logger.info(f"Detected {model_name} sequence limit: {limit} tokens")
+            return limit
+    except Exception as e:
+        logger.debug(f"Failed to read Hugging Face sequence limit: {e}")
+
+    return None
 
 
 def _query_ollama_context_limit(model_name: str, base_url: str) -> Optional[int]:
@@ -320,6 +352,104 @@ def _query_lmstudio_context_limit(model_name: str, base_url: str) -> Optional[in
 # Global model cache to avoid repeated loading
 _model_cache: dict[str, Any] = {}
 
+_DEFAULT_CUDA_BATCH_SIZE = 256
+_DEFAULT_MPS_BATCH_SIZE = 128
+
+
+def _parse_positive_int_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("Invalid %s=%r; using default %d", name, raw, default)
+        return default
+    if value < 1:
+        logger.warning("%s must be >= 1; using default %d", name, default)
+        return default
+    return value
+
+
+def _resolve_cpu_thread_count() -> int:
+    return _parse_positive_int_env("LEANN_CPU_THREADS", min(8, os.cpu_count() or 4))
+
+
+def _resolve_adaptive_batch_size(device: str, model_name: str) -> int:
+    if device == "cuda":
+        return _parse_positive_int_env("LEANN_CUDA_BATCH_SIZE", _DEFAULT_CUDA_BATCH_SIZE)
+    if device == "mps":
+        default = 32 if model_name == "Qwen/Qwen3-Embedding-0.6B" else _DEFAULT_MPS_BATCH_SIZE
+        return _parse_positive_int_env("LEANN_MPS_BATCH_SIZE", default)
+    return 32
+
+
+def _cap_cuda_batch_by_vram(requested: int, max_length: int = 512) -> int:
+    auto = os.getenv("LEANN_CUDA_AUTO_BATCH", "1").lower()
+    if auto in ("0", "false", "no"):
+        return requested
+    import torch
+
+    if not torch.cuda.is_available():
+        return requested
+    try:
+        free_bytes, _total = torch.cuda.mem_get_info()
+    except Exception:
+        return requested
+
+    # Eager-attention peak memory scales ~O(seq^2) per sequence in the batch.
+    bytes_per_seq = max(8_000_000, max_length * max_length * 32)
+    budget = int(free_bytes * 0.2)
+    max_by_vram = max(1, budget // bytes_per_seq)
+    capped = min(requested, max_by_vram)
+    if capped < requested:
+        logger.info(
+            "Capping CUDA embedding batch size %d -> %d (%.2f GiB free VRAM)",
+            requested,
+            capped,
+            free_bytes / (1024**3),
+        )
+    return capped
+
+
+def _encode_with_oom_retry(
+    model: _SentenceTransformerLike,
+    texts: list[str],
+    batch_size: int,
+    *,
+    is_build: bool,
+    device: str,
+) -> Any:
+    import torch
+
+    current = batch_size
+    while True:
+        try:
+            with torch.inference_mode():
+                return model.encode(
+                    texts,
+                    batch_size=current,
+                    show_progress_bar=is_build,
+                    convert_to_numpy=True,
+                    normalize_embeddings=False,
+                    device=device,
+                )
+        except RuntimeError as exc:
+            oom = "out of memory" in str(exc).lower()
+            if torch.cuda.is_available():
+                oom = oom or isinstance(exc, torch.cuda.OutOfMemoryError)
+            if not oom or current <= 1:
+                raise
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            next_batch = max(1, current // 2)
+            logger.warning(
+                "CUDA OOM at embedding batch_size=%d; retrying with batch_size=%d",
+                current,
+                next_batch,
+            )
+            current = next_batch
+
 
 def compute_embeddings(
     texts: list[str],
@@ -331,6 +461,8 @@ def compute_embeddings(
     manual_tokenize: bool = False,
     max_length: int = 512,
     provider_options: Optional[dict[str, Any]] = None,
+    *,
+    is_query: bool = False,
 ) -> np.ndarray:
     """
     Unified embedding computation entry point
@@ -342,6 +474,7 @@ def compute_embeddings(
         is_build: Whether this is a build operation (shows progress bar)
         batch_size: Batch size for processing
         adaptive_optimization: Whether to use adaptive optimization based on batch size
+        is_query: Whether the texts are search queries (used by Gemini)
 
     Returns:
         Normalized embeddings array, shape: (len(texts), embedding_dim)
@@ -383,9 +516,10 @@ def compute_embeddings(
             base_url=provider_options.get("base_url"),
             api_key=provider_options.get("api_key"),
             provider_options=provider_options,
+            is_build=is_build,
         )
     elif mode == "mlx":
-        return compute_embeddings_mlx(texts, model_name)
+        return compute_embeddings_mlx(texts, model_name, is_build=is_build)
     elif mode == "ollama":
         return compute_embeddings_ollama(
             texts,
@@ -395,9 +529,49 @@ def compute_embeddings(
             provider_options=provider_options,
         )
     elif mode == "gemini":
-        return compute_embeddings_gemini(texts, model_name, is_build=is_build)
+        return compute_embeddings_gemini(texts, model_name, is_build=is_build, is_query=is_query)
     else:
         raise ValueError(f"Unsupported embedding mode: {mode}")
+
+
+def _resolve_trust_remote_code() -> bool:
+    """Whether to execute model-repository code when loading an embedding model.
+
+    Off by default: trust_remote_code runs arbitrary Python from the model repo.
+    Set LEANN_TRUST_REMOTE_CODE=1 for a model that needs it;
+    _assert_remote_code_available names the variable when it hits one.
+    """
+    return os.getenv("LEANN_TRUST_REMOTE_CODE", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _assert_remote_code_available(model_name: str, trust_remote_code: bool) -> None:
+    """Refuse to load a model whose real architecture would be silently discarded.
+
+    jinaai/jina-embeddings-v2-base-code and other custom encoders declare their
+    architecture through config.auto_map while keeping model_type="bert". Loaded
+    without trust_remote_code, transformers builds a vanilla BertModel instead,
+    drops every weight it cannot map, randomly initialises the rest, and returns
+    one constant vector for every input. Nothing raises: the index builds, search
+    returns results, and the ranking is noise. Raise here instead.
+    """
+    if trust_remote_code:
+        return
+    try:
+        from transformers import AutoConfig
+
+        auto_map = getattr(AutoConfig.from_pretrained(model_name), "auto_map", None)
+    except Exception as exc:
+        # Offline, a private repo, or not a transformers model: nothing to assert.
+        logger.debug(f"Could not read the config for {model_name}: {exc}")
+        return
+    if auto_map:
+        raise ValueError(
+            f"{model_name} ships its own modeling code (config.auto_map: "
+            f"{sorted(auto_map)}). Loading it without trust_remote_code produces a "
+            "randomly initialised model that returns an identical embedding for every "
+            "input, so the index would rank by noise. Set LEANN_TRUST_REMOTE_CODE=1 to "
+            "run the model repository's code, or pick a model that does not need it."
+        )
 
 
 def compute_embeddings_sentence_transformers(
@@ -447,19 +621,23 @@ def compute_embeddings_sentence_transformers(
         else:
             device = "cpu"
 
+    # CPU torch ships no fp16 kernels for several ops (LayerNorm raises
+    # "LayerNormKernelImpl" not implemented for 'Half') - force fp32 on CPU.
+    if device == "cpu" and use_fp16:
+        use_fp16 = False
+        logger.info("CPU device detected: disabling fp16 (no fp16 CPU kernels)")
+
     # Apply optimizations based on benchmark results
     if adaptive_optimization:
-        # Use optimal batch_size constants for different devices based on benchmark results
-        if device == "mps":
-            batch_size = 128  # MPS optimal batch size from benchmark
-            if model_name == "Qwen/Qwen3-Embedding-0.6B":
-                batch_size = 32
-        elif device == "cuda":
-            batch_size = 256  # CUDA optimal batch size
-        # Keep original batch_size for CPU
+        batch_size = _resolve_adaptive_batch_size(device, model_name)
+
+    trust_remote_code = _resolve_trust_remote_code()
+    _assert_remote_code_available(model_name, trust_remote_code)
 
     # Create cache key
-    cache_key = f"sentence_transformers_{model_name}_{device}_{use_fp16}_optimized"
+    cache_key = (
+        f"sentence_transformers_{model_name}_{device}_{use_fp16}_{trust_remote_code}_optimized"
+    )
 
     pre_model_init_end_time = time.time()
     logger.debug(
@@ -493,7 +671,7 @@ def compute_embeddings_sentence_transformers(
             pass
         elif device == "cpu":
             # TODO: Haven't tested this yet
-            torch.set_num_threads(min(8, os.cpu_count() or 4))
+            torch.set_num_threads(_resolve_cpu_thread_count())
             try:
                 torch.backends.mkldnn.enabled = True
             except AttributeError:
@@ -523,6 +701,7 @@ def compute_embeddings_sentence_transformers(
             model = SentenceTransformer(
                 model_name,
                 device=device,
+                trust_remote_code=trust_remote_code,
                 model_kwargs=local_model_kwargs,
                 tokenizer_kwargs=local_tokenizer_kwargs,
                 local_files_only=True,
@@ -538,6 +717,7 @@ def compute_embeddings_sentence_transformers(
                     model = SentenceTransformer(
                         model_name,
                         device=device,
+                        trust_remote_code=trust_remote_code,
                         local_files_only=True,
                     )
                     logger.info("Model loaded successfully! (local + basic)")
@@ -546,6 +726,7 @@ def compute_embeddings_sentence_transformers(
                     model = SentenceTransformer(
                         model_name,
                         device=device,
+                        trust_remote_code=trust_remote_code,
                         local_files_only=False,
                     )
                     logger.info("Model loaded successfully! (network + basic)")
@@ -563,6 +744,7 @@ def compute_embeddings_sentence_transformers(
                 model = SentenceTransformer(
                     model_name,
                     device=device,
+                    trust_remote_code=trust_remote_code,
                     model_kwargs=network_model_kwargs,
                     tokenizer_kwargs=network_tokenizer_kwargs,
                     local_files_only=False,
@@ -576,6 +758,7 @@ def compute_embeddings_sentence_transformers(
                     model = SentenceTransformer(
                         model_name,
                         device=device,
+                        trust_remote_code=trust_remote_code,
                         local_files_only=False,
                     )
                     logger.info("Model loaded successfully! (network + basic)")
@@ -617,18 +800,19 @@ def compute_embeddings_sentence_transformers(
         )
         logger.info(f"start sentence transformers {model} takes {end_time - start_time}")
 
+    if device == "cuda" and adaptive_optimization:
+        batch_size = _cap_cuda_batch_by_vram(batch_size, max_length=max_length)
+
     start_time = time.time()
     if not manual_tokenize:
         # Use SentenceTransformer's optimized encode path (default)
-        with torch.inference_mode():
-            embeddings = model.encode(
-                texts,
-                batch_size=batch_size,
-                show_progress_bar=is_build,  # Don't show progress bar in server environment
-                convert_to_numpy=True,
-                normalize_embeddings=False,
-                device=device,
-            )
+        embeddings = _encode_with_oom_retry(
+            model,
+            texts,
+            batch_size,
+            is_build=is_build,
+            device=device,
+        )
         # Synchronize if CUDA to measure accurate wall time
         try:
             if torch.cuda.is_available():
@@ -756,8 +940,8 @@ def compute_embeddings_openai(
     base_url: Optional[str] = None,
     api_key: Optional[str] = None,
     provider_options: Optional[dict[str, Any]] = None,
+    is_build: bool = False,
 ) -> np.ndarray:
-    # TODO: @yichuan-w add progress bar only in build mode
     """Compute embeddings using OpenAI API"""
     try:
         import openai
@@ -844,9 +1028,12 @@ def compute_embeddings_openai(
 
         total_batches = (len(texts) + max_batch_size - 1) // max_batch_size
         batch_range = range(0, len(texts), max_batch_size)
-        batch_iterator = tqdm(
-            batch_range, desc="Computing embeddings", unit="batch", total=total_batches
-        )
+        if is_build:
+            batch_iterator = tqdm(
+                batch_range, desc="Computing embeddings", unit="batch", total=total_batches
+            )
+        else:
+            batch_iterator = batch_range
     except ImportError:
         # Fallback when tqdm is not available
         batch_iterator = range(0, len(texts), max_batch_size)
@@ -875,8 +1062,9 @@ def compute_embeddings_openai(
     return embeddings
 
 
-def compute_embeddings_mlx(chunks: list[str], model_name: str, batch_size: int = 16) -> np.ndarray:
-    # TODO: @yichuan-w add progress bar only in build mode
+def compute_embeddings_mlx(
+    chunks: list[str], model_name: str, batch_size: int = 16, is_build: bool = False
+) -> np.ndarray:
     """Computes embeddings using an MLX model."""
     try:
         import mlx.core as mx
@@ -907,9 +1095,11 @@ def compute_embeddings_mlx(chunks: list[str], model_name: str, batch_size: int =
     try:
         from tqdm import tqdm
 
-        batch_iterator = tqdm(
-            range(0, len(chunks), batch_size), desc="Computing embeddings", unit="batch"
-        )
+        batch_range = range(0, len(chunks), batch_size)
+        if is_build:
+            batch_iterator = tqdm(batch_range, desc="Computing embeddings", unit="batch")
+        else:
+            batch_iterator = batch_range
     except ImportError:
         batch_iterator = range(0, len(chunks), batch_size)
 
@@ -1273,7 +1463,11 @@ def compute_embeddings_ollama(
 
 
 def compute_embeddings_gemini(
-    texts: list[str], model_name: str = "text-embedding-004", is_build: bool = False
+    texts: list[str],
+    model_name: str = "text-embedding-004",
+    is_build: bool = False,
+    *,
+    is_query: bool = False,
 ) -> np.ndarray:
     """
     Compute embeddings using Google Gemini API.
@@ -1281,7 +1475,8 @@ def compute_embeddings_gemini(
     Args:
         texts: List of texts to compute embeddings for
         model_name: Gemini model name (default: "text-embedding-004")
-        is_build: Whether this is a build operation (shows progress bar)
+        is_build: Whether this is a build operation
+        is_query: Whether the texts are search queries
 
     Returns:
         Embeddings array, shape: (len(texts), embedding_dim)
@@ -1326,6 +1521,7 @@ def compute_embeddings_gemini(
         # Fallback when tqdm is not available
         batch_iterator = range(0, len(texts), max_batch_size)
 
+    task_type = "RETRIEVAL_QUERY" if is_query else "RETRIEVAL_DOCUMENT"
     for i in batch_iterator:
         batch_texts = texts[i : i + max_batch_size]
 
@@ -1334,9 +1530,7 @@ def compute_embeddings_gemini(
             response = client.models.embed_content(
                 model=model_name,
                 contents=batch_texts,
-                config=genai.types.EmbedContentConfig(
-                    task_type="RETRIEVAL_DOCUMENT"  # For document embedding
-                ),
+                config=genai.types.EmbedContentConfig(task_type=task_type),
             )
 
             # Extract embeddings from response
